@@ -34,6 +34,13 @@ type activity struct {
 	Place           string         `json:"place,omitempty"`
 	BestEfforts     map[string]int `json:"bestEfforts,omitempty"`
 	Route           []point        `json:"route"`
+
+	runSource runMeasurements
+}
+
+type runMeasurements struct {
+	distanceKM      float64
+	durationSeconds float64
 }
 
 type quantity struct {
@@ -163,6 +170,10 @@ func (source workout) activity() (activity, bool) {
 	if elevation, ok := source.Elevation.convert(elevationUnits); ok {
 		result.AscentMeters = rounded(elevation)
 	}
+	if kind == "run" {
+		result.runSource = runMeasurements{distanceKM: distance, durationSeconds: source.Duration}
+		result.BestEfforts = bestEfforts(source.Splits)
+	}
 	if track || kind == "swim" || kind == "indoor_walk" || kind == "treadmill" {
 		if distance < math.MaxFloat64/10000 {
 			distance = math.Round(distance*10000) / 10000
@@ -177,9 +188,6 @@ func (source workout) activity() (activity, bool) {
 		}
 	}
 	result.City = workoutCity(source.City, result.Route)
-	if kind == "run" {
-		result.BestEfforts = bestEfforts(source.Splits)
-	}
 	return result, true
 }
 

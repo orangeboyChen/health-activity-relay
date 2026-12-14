@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -124,5 +126,69 @@ func TestReplayKeepsSnapshotForBatchWithNoNetChanges(t *testing.T) {
 	}
 	if after := *recovered.snapshot.Load(); !bytes.Equal(before, after) {
 		t.Fatalf("replaying a batch with no net changes altered the snapshot: %s", after)
+	}
+}
+
+func TestSparseRunningExportPreservesBestEfforts(t *testing.T) {
+	dataDir := t.TempDir()
+	s, err := openStore(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	run := func(duration, splitSeconds int) []byte {
+		record := fmt.Sprintf(`{"id":"running","name":"Running","start":"2026-04-01T00:00:00Z","duration":%d,"distance":{"qty":5,"units":"km"}`, duration)
+		if splitSeconds != 0 {
+			split := fmt.Sprintf(`{"metrics":{"distance":{"qty":1,"units":"km"}},"elapsedDuration":%d}`, splitSeconds)
+			record += `,"splits":[{"targetDistance":{"qty":1,"units":"km"},"items":[` + strings.Repeat(split+",", 4) + split + `]}]`
+		}
+		return []byte(`{"workouts":[` + record + `}]}`)
+	}
+	assertEffort := func(want int) {
+		t.Helper()
+		var feed activityFeed
+		if err := json.Unmarshal(*s.snapshot.Load(), &feed); err != nil {
+			t.Fatal(err)
+		}
+		if len(feed.Activities) != 1 {
+			t.Fatalf("expected one running workout, got %+v", feed)
+		}
+		if got := feed.Activities[0].BestEfforts["5k"]; got != want {
+			t.Fatalf("5 km best effort = %d seconds, want %d", got, want)
+		}
+	}
+	for _, upload := range []struct {
+		duration, splitSeconds, expected int
+	}{
+		{1500, 300, 1500},
+		{1500, 0, 1500},
+		{1500, 294, 1470},
+		{1501, 0, 0},
+	} {
+		if err := saveBody(s, run(upload.duration, upload.splitSeconds)); err != nil {
+			t.Fatal(err)
+		}
+		assertEffort(upload.expected)
+		s, err = openStore(dataDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertEffort(upload.expected)
+	}
+
+	// Keep the exact measurement for later matching, even when the exported
+	// workout still rounds to the same duration and has no best efforts.
+	before := s.snapshot.Load()
+	if err := saveBody(s, run(1502, 0)); err != nil {
+		t.Fatal(err)
+	}
+	if s.snapshot.Load() != before || s.records["running"].runSource.durationSeconds != 1502 {
+		t.Fatal("an internal measurement change should be recorded without replacing the feed")
+	}
+	recovered, err := openStore(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(*before, *recovered.snapshot.Load()) || recovered.records["running"].runSource.durationSeconds != 1502 {
+		t.Fatal("replay should restore the internal change without changing the feed")
 	}
 }

@@ -104,11 +104,11 @@ func (s *store) replay(name string) (*time.Time, error) {
 	if err != nil {
 		return nil, err
 	}
-	updates := changedActivities(s.records, items)
+	updates, feedChanged := changedActivities(s.records, items)
 	maps.Copy(s.records, updates)
 	s.seen[digest] = struct{}{}
 	s.sequence = sequence
-	if len(updates) == 0 {
+	if !feedChanged {
 		return nil, nil
 	}
 	timestamp := time.UnixMilli(millis).UTC()
@@ -130,9 +130,9 @@ func (s *store) save(body []byte, items []activity) error {
 	}
 
 	timestamp := time.Now().UTC().Truncate(time.Millisecond)
-	updates := changedActivities(s.records, items)
+	updates, feedChanged := changedActivities(s.records, items)
 	var snapshot []byte
-	if len(updates) != 0 {
+	if feedChanged {
 		next := maps.Clone(s.records)
 		maps.Copy(next, updates)
 		var err error
@@ -172,7 +172,7 @@ func (s *store) commitPending() error {
 
 // changedActivities compares only IDs touched by the upload. Resolve repeated
 // IDs in upload order before comparing the final records with the current feed.
-func changedActivities(current map[string]activity, items []activity) map[string]activity {
+func changedActivities(current map[string]activity, items []activity) (map[string]activity, bool) {
 	updates := make(map[string]activity)
 	for _, item := range items {
 		previous, exists := updates[item.ID]
@@ -185,14 +185,24 @@ func changedActivities(current map[string]activity, items []activity) map[string
 				item.City = previous.City
 			}
 		}
+		if item.Kind == "run" && previous.Kind == "run" && item.BestEfforts == nil &&
+			previous.Date.Equal(item.Date) && previous.runSource == item.runSource {
+			item.BestEfforts = previous.BestEfforts
+		}
 		updates[item.ID] = item
 	}
+	feedChanged := false
 	for id, item := range updates {
-		if previous, exists := current[id]; exists && reflect.DeepEqual(previous, item) {
+		previous, exists := current[id]
+		sameRunSource := previous.runSource == item.runSource
+		previous.runSource = item.runSource
+		if !exists || !reflect.DeepEqual(previous, item) {
+			feedChanged = true
+		} else if sameRunSource {
 			delete(updates, id)
 		}
 	}
-	return updates
+	return updates, feedChanged
 }
 
 func makeSnapshot(records map[string]activity, updatedAt *time.Time) ([]byte, error) {

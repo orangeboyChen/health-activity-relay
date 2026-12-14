@@ -3,7 +3,6 @@ package relay
 import (
 	"bytes"
 	"context"
-	"database/sql"
 	"errors"
 	"io"
 	"log/slog"
@@ -14,7 +13,6 @@ import (
 	"strconv"
 	"time"
 
-	_ "github.com/jackc/pgx/v5/stdlib"
 	"github.com/minio/minio-go/v7"
 	"github.com/minio/minio-go/v7/pkg/credentials"
 )
@@ -84,17 +82,10 @@ func NewManaged(ctx context.Context, config Config, c ManagementConfig, logger *
 		return nil, nil, err
 	}
 	logger.Info("opening activity database")
-	db, err := sql.Open("pgx", c.DatabaseURL)
-	if err != nil {
-		return nil, nil, err
-	}
-	db.SetMaxOpenConns(10)
-	db.SetConnMaxLifetime(30 * time.Minute)
-	closeDB := func() { _ = db.Close() }
 	startup, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	if _, err = db.ExecContext(startup, schema); err != nil {
-		closeDB()
+	db, closeDB, err := openPostgres(startup, c.DatabaseURL)
+	if err != nil {
 		return nil, nil, err
 	}
 	s := postgresStore{db: db, archive: objects}

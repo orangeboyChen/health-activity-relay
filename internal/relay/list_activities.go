@@ -2,22 +2,28 @@ package relay
 
 import (
 	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"net/url"
 	"strconv"
 	"time"
+
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 type activityList struct {
 	status      string
 	kind        string
-	zone        string
+	zone        *time.Location
 	from, until *time.Time
 	page, limit int
 }
 
 func parseActivityList(values url.Values, zone *time.Location) (activityList, error) {
-	f := activityList{status: values.Get("status"), kind: values.Get("kind"), zone: zone.String(), page: 1, limit: 25}
+	f := activityList{status: values.Get("status"), kind: values.Get("kind"), zone: zone, page: 1, limit: 25}
 	switch f.status {
 	case "", "active":
 		f.status = "active"
@@ -50,33 +56,131 @@ func parseActivityList(values url.Values, zone *time.Location) (activityList, er
 	return f, nil
 }
 
+type activityPage struct {
+	Total int64                        `json:"total"`
+	Page  int                          `json:"page"`
+	Pages int                          `json:"pages"`
+	Limit int                          `json:"limit"`
+	Zone  string                       `json:"timeZone"`
+	Kinds []string                     `json:"kinds"`
+	Years []int                        `json:"years"`
+	Items []map[string]json.RawMessage `json:"items"`
+}
+
+type activitySource struct {
+	Type string `json:"type"`
+	File string `json:"file"`
+}
+
 func (s postgresStore) list(ctx context.Context, f activityList) ([]byte, error) {
-	var data []byte
-	// Page IDs first so we read routes and source links only for the returned rows.
-	err := s.db.QueryRowContext(ctx, `WITH scoped AS (
-		SELECT id, started, kind FROM relay_activities WHERE $1 = 'all' OR deleted = ($1 = 'deleted')
-	), matched AS (
-		SELECT id, started FROM scoped WHERE ($2 = '' OR kind = $2)
-		AND ($3::timestamptz IS NULL OR (started >= $3 AND started < $4))
-	), totals AS (
-		SELECT count(*) AS total, greatest(1,(count(*)+$5::integer-1)/$5::integer) AS pages FROM matched
-	), bounds AS (
-		SELECT total,pages,least(pages,$6::integer) AS page FROM totals
-	), page_ids AS (
-		SELECT id, started FROM matched ORDER BY started DESC,id
-		LIMIT $5::integer OFFSET (SELECT (page-1)*$5::integer FROM bounds)
-	)
-	SELECT jsonb_build_object(
-		'total', total, 'page', page, 'pages', pages, 'limit', $5::integer, 'timeZone', $7::text,
-		'kinds', coalesce((SELECT jsonb_agg(DISTINCT kind ORDER BY kind) FROM scoped),'[]'::jsonb),
-		'years', coalesce((SELECT jsonb_agg(DISTINCT y ORDER BY y DESC) FROM (
-			SELECT extract(year FROM started AT TIME ZONE $7::text)::integer AS y FROM scoped
-		) AS available_years),'[]'::jsonb),
-		'items', coalesce((SELECT jsonb_agg((a.data - 'route') ||
-			jsonb_build_object('deleted',a.deleted,'sources',coalesce((SELECT jsonb_agg(jsonb_build_object(
-				'type',source,'file',original_id) ORDER BY source,source_id)
-				FROM relay_sources WHERE activity_id=a.id),'[]'::jsonb))
-			ORDER BY p.started DESC,p.id) FROM page_ids p JOIN relay_activities a ON a.id=p.id),'[]'::jsonb)
-	) FROM bounds`, f.status, f.kind, f.from, f.until, f.limit, f.page, f.zone).Scan(&data)
-	return data, err
+	page := activityPage{
+		Limit: f.limit, Zone: f.zone.String(),
+		Kinds: []string{}, Items: []map[string]json.RawMessage{},
+	}
+	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		scope := tx.Model(&relayActivityRow{})
+		if f.status != "all" {
+			scope = scope.Where(clause.Eq{Column: "deleted", Value: f.status == "deleted"})
+		}
+		scope = scope.Session(&gorm.Session{})
+		if err := scope.Distinct("kind").Order(clause.OrderByColumn{Column: clause.Column{Name: "kind"}}).
+			Pluck("kind", &page.Kinds).Error; err != nil {
+			return err
+		}
+		years, err := activityYears(scope, f.zone)
+		if err != nil {
+			return err
+		}
+		page.Years = years
+
+		matched := scope
+		if f.kind != "" {
+			matched = matched.Where(clause.Eq{Column: "kind", Value: f.kind})
+		}
+		if f.from != nil {
+			matched = matched.Where(
+				clause.Gte{Column: "started", Value: *f.from},
+				clause.Lt{Column: "started", Value: *f.until},
+			)
+		}
+		matched = matched.Session(&gorm.Session{})
+		if err := matched.Count(&page.Total).Error; err != nil {
+			return err
+		}
+		page.Pages = max(1, int((page.Total+int64(f.limit)-1)/int64(f.limit)))
+		page.Page = min(f.page, page.Pages)
+		if page.Total == 0 {
+			return nil
+		}
+
+		var rows []relayActivityRow
+		if err := matched.Select("id", "data", "deleted").Clauses(activityOrder()).
+			Limit(f.limit).Offset((page.Page - 1) * f.limit).Find(&rows).Error; err != nil {
+			return err
+		}
+		page.Items, err = activityPageItems(tx, rows)
+		return err
+	}, &sql.TxOptions{ReadOnly: true, Isolation: sql.LevelRepeatableRead})
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(page)
+}
+
+func activityYears(scope *gorm.DB, zone *time.Location) ([]int, error) {
+	// Seek the newest row before each year boundary without fetching every date.
+	latest := scope.Select("started").Order(clause.OrderByColumn{Column: clause.Column{Name: "started"}, Desc: true}).
+		Session(&gorm.Session{})
+	query := latest
+	years := []int{}
+	for {
+		var row relayActivityRow
+		err := query.Take(&row).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return years, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		year := row.Started.In(zone).Year()
+		years = append(years, year)
+		boundary := time.Date(year, time.January, 1, 0, 0, 0, 0, zone)
+		query = latest.Where(clause.Lt{Column: "started", Value: boundary})
+	}
+}
+
+func activityPageItems(tx *gorm.DB, rows []relayActivityRow) ([]map[string]json.RawMessage, error) {
+	ids := make([]string, len(rows))
+	for i, row := range rows {
+		ids[i] = row.ID
+	}
+	var links []relaySourceRow
+	err := tx.Select("activity_id", "source", "original_id").Where(map[string]any{"activity_id": ids}).
+		Clauses(clause.OrderBy{Columns: []clause.OrderByColumn{
+			{Column: clause.Column{Name: "activity_id"}},
+			{Column: clause.Column{Name: "source"}},
+			{Column: clause.Column{Name: "source_id"}},
+		}}).Find(&links).Error
+	if err != nil {
+		return nil, err
+	}
+	sources := make(map[string][]activitySource, len(rows))
+	for _, link := range links {
+		sources[link.ActivityID] = append(sources[link.ActivityID], activitySource{Type: link.Source, File: link.OriginalID})
+	}
+	items := make([]map[string]json.RawMessage, len(rows))
+	for i, row := range rows {
+		item := make(map[string]json.RawMessage)
+		if err := json.Unmarshal(row.Data, &item); err != nil {
+			return nil, err
+		}
+		if item == nil {
+			return nil, errors.New("invalid stored activity")
+		}
+		delete(item, "route")
+		item["deleted"] = json.RawMessage(strconv.FormatBool(row.Deleted))
+		item["sources"], _ = json.Marshal(append([]activitySource{}, sources[row.ID]...))
+		items[i] = item
+	}
+	return items, nil
 }

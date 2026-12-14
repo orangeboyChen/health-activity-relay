@@ -87,8 +87,8 @@ func (a *adminService) requireAdmin(next http.HandlerFunc) http.HandlerFunc {
 		if !a.keys.signedIn(r) {
 			var enrolled bool
 			if a.keys.openSetup {
-				err := a.store.db.QueryRowContext(r.Context(),
-					"SELECT EXISTS (SELECT 1 FROM relay_passkeys)").Scan(&enrolled)
+				var err error
+				enrolled, err = passkeyEnrolled(a.keys.db.WithContext(r.Context()))
 				if err != nil {
 					a.failed(w, err)
 					return

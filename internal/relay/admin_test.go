@@ -67,6 +67,9 @@ func managedForTest(t *testing.T) (Config, ManagementConfig, http.Handler) {
 		Endpoint: os.Getenv("TEST_S3_ENDPOINT"), Bucket: "relay-" + strings.ToLower(rand.Text()), Region: "us-east-1",
 		AccessKey: "relay-test", SecretKey: "relay-test-secret", ImportLegacy: true,
 	}
+	if access := os.Getenv("TEST_S3_ACCESS_KEY"); access != "" {
+		c.AccessKey, c.SecretKey = access, os.Getenv("TEST_S3_SECRET_KEY")
+	}
 	if c.Endpoint == "" {
 		t.Fatal("set TEST_S3_ENDPOINT with TEST_DATABASE_URL")
 	}
@@ -448,5 +451,77 @@ func TestManagedStartupErrors(t *testing.T) {
 	cfg.MaxBodyBytes = 0
 	if _, _, err := NewManaged(t.Context(), cfg, c, slog.Default()); err == nil {
 		t.Fatal("invalid core settings were accepted")
+	}
+}
+
+func TestOpenSetupClosesAfterFirstPasskey(t *testing.T) {
+	config, c, _ := managedForTest(t)
+	c.OpenSetup, c.BootstrapToken, c.ImportLegacy = true, "", false
+	h, closeDB, err := NewManaged(t.Context(), config, c, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeDB()
+
+	send := func(method, path, host, body string, cookies ...*http.Cookie) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequest(method, adminOrigin+path, strings.NewReader(body))
+		if host != "" {
+			req.Host = host
+		}
+		if method == "POST" {
+			req.Header.Set("Origin", adminOrigin)
+			req.Header.Set("Content-Type", "application/json")
+		}
+		for _, cookie := range cookies {
+			req.AddCookie(cookie)
+		}
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		return w
+	}
+	expect := func(r *httptest.ResponseRecorder, status int) {
+		t.Helper()
+		if r.Code != status {
+			t.Fatalf("got %d, want %d: %s", r.Code, status, r.Body)
+		}
+	}
+	expect(send("GET", "/admin/api/activities", "unexpected.example", ""), http.StatusMisdirectedRequest)
+	expect(send("GET", "/admin/api/activities", "", ""), http.StatusOK)
+	status := send("GET", "/admin/api/status", "", "")
+	if !strings.Contains(status.Body.String(), `"signedIn":true`) {
+		t.Fatalf("open setup must allow using the dashboard: %s", status.Body)
+	}
+	key := makeKey(t)
+	authenticate := func(operation string) []*http.Cookie {
+		t.Helper()
+		begin := send("POST", "/admin/api/"+operation+"/begin", "", "")
+		expect(begin, http.StatusOK)
+		finish := send("POST", "/admin/api/"+operation+"/finish", "", string(keyReply(t, begin.Body.Bytes(), key, operation == "register")), begin.Result().Cookies()...)
+		expect(finish, http.StatusNoContent)
+		return finish.Result().Cookies()
+	}
+	session := authenticate("register")
+	expect(send("GET", "/admin/api/activities", "", "", session...), http.StatusOK)
+	expect(send("GET", "/admin/api/activities", "", ""), http.StatusUnauthorized)
+	expect(send("POST", "/admin/api/register/begin", "", ""), http.StatusUnauthorized)
+	session = authenticate("login")
+	expect(send("GET", "/admin/api/activities", "", "", session...), http.StatusOK)
+}
+
+func TestLocalPasskeyOriginAndOpenSetup(t *testing.T) {
+	env := map[string]string{"DATABASE_URL": "postgres://example", "ADMIN_OPEN_SETUP": "true"}
+	cfg, err := ManagementFromEnv(func(key string) string { return env[key] })
+	if err != nil || !cfg.OpenSetup {
+		t.Fatalf("open setup configuration: %+v (%v)", cfg, err)
+	}
+	cfg.Origin = "http://localhost:18080"
+	keys, err := newPasskeys(nil, cfg)
+	if err != nil || keys.engine.Config.RPOrigins[0] != cfg.Origin {
+		t.Fatalf("could not create passkey options for localhost: %v", err)
+	}
+	env["ADMIN_OPEN_SETUP"] = "invalid"
+	if _, err := ManagementFromEnv(func(key string) string { return env[key] }); err == nil {
+		t.Fatal("invalid open setup configuration accepted")
 	}
 }

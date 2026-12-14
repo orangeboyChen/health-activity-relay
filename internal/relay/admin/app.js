@@ -182,6 +182,7 @@ find("logout").onclick = action(find("logout"), async () => {
 async function start() {
   const status = await api("status");
   find("session").hidden = !status.signedIn;
+  find("logout").hidden = !status.enrolled;
   find("workspace").hidden = !status.signedIn;
   find("auth").hidden = status.signedIn;
   find("enroll").hidden = !status.canBootstrap || status.enrolled;

@@ -20,6 +20,7 @@ type adminService struct {
 	keys   *passkeys
 	logger *slog.Logger
 	origin string
+	host   string
 	limit  int64
 }
 
@@ -28,7 +29,8 @@ func newAdmin(store postgresStore, config ManagementConfig, logger *slog.Logger)
 	if err != nil {
 		return nil, err
 	}
-	return &adminService{store: store, keys: keys, logger: logger, origin: strings.TrimSuffix(config.Origin, "/"), limit: config.TCXLimit}, nil
+	u, _ := parseServiceURL(config.Origin)
+	return &adminService{store: store, keys: keys, logger: logger, origin: strings.TrimSuffix(config.Origin, "/"), host: u.Host, limit: config.TCXLimit}, nil
 }
 
 func (a *adminService) mount(root *http.ServeMux) {
@@ -54,6 +56,10 @@ func (a *adminService) mount(root *http.ServeMux) {
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Content-Security-Policy", "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+		if a.keys.openSetup && !strings.EqualFold(r.Host, a.host) {
+			http.Error(w, "unexpected request host", http.StatusMisdirectedRequest)
+			return
+		}
 		if r.Method != http.MethodGet && r.Method != http.MethodHead && r.Header.Get("Origin") != a.origin {
 			http.Error(w, "unexpected request origin", 403)
 			return
@@ -69,8 +75,19 @@ func writeJSON(w http.ResponseWriter, value any) {
 func (a *adminService) requireAdmin(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if !a.keys.signedIn(r) {
-			http.Error(w, "sign in with your passkey", 401)
-			return
+			var enrolled bool
+			if a.keys.openSetup {
+				err := a.store.db.QueryRowContext(r.Context(),
+					"SELECT EXISTS (SELECT 1 FROM relay_passkeys)").Scan(&enrolled)
+				if err != nil {
+					a.failed(w, err)
+					return
+				}
+			}
+			if !a.keys.openSetup || enrolled {
+				http.Error(w, "sign in with your passkey", 401)
+				return
+			}
 		}
 		next(w, r)
 	}
@@ -81,7 +98,11 @@ func (a *adminService) status(w http.ResponseWriter, r *http.Request) {
 		a.failed(w, err)
 		return
 	}
-	writeJSON(w, map[string]bool{"signedIn": a.keys.signedIn(r), "enrolled": len(user.keys) > 0, "canBootstrap": a.keys.bootstrap != ""})
+	enrolled := len(user.keys) > 0
+	writeJSON(w, map[string]bool{
+		"signedIn": a.keys.signedIn(r) || (a.keys.openSetup && !enrolled),
+		"enrolled": enrolled, "canBootstrap": a.keys.bootstrap != "",
+	})
 }
 func (a *adminService) failed(w http.ResponseWriter, err error) {
 	if errors.Is(err, errNotFound) {

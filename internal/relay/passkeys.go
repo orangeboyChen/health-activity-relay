@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -34,6 +35,7 @@ type passkeys struct {
 	db        *sql.DB
 	engine    *webauthn.WebAuthn
 	bootstrap string
+	openSetup bool
 	mu        sync.Mutex
 	flows     map[string]challenge
 	sessions  map[string]time.Time
@@ -46,17 +48,17 @@ const (
 
 func newPasskeys(db *sql.DB, c ManagementConfig) (*passkeys, error) {
 	u, err := parseServiceURL(c.Origin)
-	if err != nil || u.Scheme != "https" {
-		return nil, errors.New("ADMIN_ORIGIN must be the HTTPS address of the management page")
+	if err != nil || (u.Scheme != "https" && !strings.EqualFold(u.Hostname(), "localhost")) {
+		return nil, errors.New("ADMIN_ORIGIN must use HTTPS or http://localhost for local access")
 	}
 	if c.BootstrapToken != "" && (!validToken(c.BootstrapToken) || len(c.BootstrapToken) < 32) {
 		return nil, errors.New("ADMIN_BOOTSTRAP_TOKEN must be at least 32 characters without whitespace")
 	}
 	engine, err := webauthn.New(&webauthn.Config{
-		RPID: u.Hostname(), RPDisplayName: "Health Activity Relay", RPOrigins: []string{"https://" + u.Host},
+		RPID: u.Hostname(), RPDisplayName: "Health Activity Relay", RPOrigins: []string{u.Scheme + "://" + u.Host},
 		AuthenticatorSelection: protocol.AuthenticatorSelection{UserVerification: protocol.VerificationRequired},
 	})
-	return &passkeys{db: db, engine: engine, bootstrap: c.BootstrapToken, flows: make(map[string]challenge), sessions: make(map[string]time.Time)}, err
+	return &passkeys{db: db, engine: engine, bootstrap: c.BootstrapToken, openSetup: c.OpenSetup, flows: make(map[string]challenge), sessions: make(map[string]time.Time)}, err
 }
 
 func (p *passkeys) user(ctx context.Context) (adminUser, error) {
@@ -131,7 +133,8 @@ func (p *passkeys) begin(register bool) http.HandlerFunc {
 		if register {
 			supplied := sha256.Sum256([]byte(r.Header.Get("X-Bootstrap-Token")))
 			expected := sha256.Sum256([]byte(p.bootstrap))
-			if !authenticated && (len(user.keys) > 0 || p.bootstrap == "" || subtle.ConstantTimeCompare(supplied[:], expected[:]) != 1) {
+			canBootstrap := p.bootstrap != "" && subtle.ConstantTimeCompare(supplied[:], expected[:]) == 1
+			if !authenticated && (len(user.keys) > 0 || (!p.openSetup && !canBootstrap)) {
 				http.Error(w, "passkey registration requires an administrator", 401)
 				return
 			}

@@ -30,6 +30,7 @@ type ManagementConfig struct {
 	BootstrapToken string
 	TCXLimit       int64
 	ImportLegacy   bool
+	OpenSetup      bool
 }
 
 // ManagementFromEnv supports the standalone filesystem relay when DATABASE_URL is absent.
@@ -50,12 +51,16 @@ func ManagementFromEnv(env func(string) string) (ManagementConfig, error) {
 		}
 		c.TCXLimit = limit
 	}
-	if raw := env("IMPORT_LEGACY_UPLOADS"); raw != "" {
-		enabled, err := strconv.ParseBool(raw)
-		if err != nil {
-			return c, errors.New("IMPORT_LEGACY_UPLOADS must be true or false")
+	for key, value := range map[string]*bool{
+		"ADMIN_OPEN_SETUP": &c.OpenSetup, "IMPORT_LEGACY_UPLOADS": &c.ImportLegacy,
+	} {
+		if raw := env(key); raw != "" {
+			enabled, err := strconv.ParseBool(raw)
+			if err != nil {
+				return c, errors.New(key + " must be true or false")
+			}
+			*value = enabled
 		}
-		c.ImportLegacy = enabled
 	}
 	if c.Region == "" {
 		c.Region = "us-east-1"

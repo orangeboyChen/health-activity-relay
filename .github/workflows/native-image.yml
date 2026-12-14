@@ -1,0 +1,60 @@
+name: Native container images
+
+on:
+  workflow_call:
+    inputs:
+      publish:
+        type: boolean
+        default: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  image:
+    name: linux/${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            machine: x86_64
+            runner: ubuntu-24.04
+          - arch: arm64
+            machine: aarch64
+            runner: ubuntu-24.04-arm
+    env:
+      ARCH: ${{ matrix.arch }}
+      MACHINE: ${{ matrix.machine }}
+      LOCAL_IMAGE: health-activity-relay:smoke
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - name: Select a native Docker builder
+        run: |
+          test "$(uname -m)" = "$MACHINE"
+          docker buildx create --use --driver docker-container
+      - name: Build the native image
+        run: docker buildx build --platform "linux/$ARCH" --provenance=false --load --tag "$LOCAL_IMAGE" .
+      - name: Exercise ingest, recovery and export in Docker
+        run: ./scripts/smoke-image.sh "$LOCAL_IMAGE"
+      - name: Publish the verified platform by digest
+        if: inputs.publish
+        env:
+          GHCR_TOKEN: ${{ github.token }}
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          docker buildx build --platform "linux/$ARCH" --provenance=false \
+            --output "type=image,name=$image,push-by-digest=true,name-canonical=true,push=true" \
+            --metadata-file image-metadata.json .
+          jq -er '."containerimage.digest" | select(test("^sha256:[0-9a-f]{64}$"))' \
+            image-metadata.json > "digest-$ARCH"
+      - uses: actions/upload-artifact@v7.0.2
+        if: inputs.publish
+        with:
+          name: digest-${{ matrix.arch }}
+          path: digest-${{ matrix.arch }}
+          if-no-files-found: error
+          retention-days: 1

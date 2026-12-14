@@ -1,2 +1,97 @@
-# health-activity-relay
-A self-hosted Health Auto Export receiver and activity feed for static sites.
+# Health Activity Relay
+
+Health Activity Relay receives Health Auto Export Workouts JSON v2, saves the original uploads on your server, and serves a normalized `activities.json` feed for static sites. A site can fetch the feed during its existing build.
+
+## Run with Docker
+
+Replace `v1.0.0` with a published release tag. If the GHCR package is private, sign in with an account that has permission to pull it.
+
+```sh
+export INGEST_TOKEN="$(openssl rand -hex 32)"
+export READ_TOKEN="$(openssl rand -hex 32)"
+docker run -d --name health-activity-relay \
+  -p 127.0.0.1:8080:8080 \
+  -v health-activity-relay:/data \
+  -e INGEST_TOKEN -e READ_TOKEN \
+  ghcr.io/orangeboychen/health-activity-relay:v1.0.0
+```
+
+Put the service behind an HTTPS reverse proxy for phone uploads or remote builds. On Kubernetes, mount a writable persistent volume at `/data` for UID and GID `65532`. Use one writer for the data directory and a `Recreate` deployment strategy so Pods never overlap. Back up the volume if you want to keep the original exports.
+
+The ingest and read tokens are independent. Give the phone the ingest token and give the build only the read token. Store them as secrets on the systems that use them.
+
+| Environment variable | Description | Default |
+| --- | --- | --- |
+| `INGEST_TOKEN` | Bearer token permitted to submit exports | Required |
+| `READ_TOKEN` | Separate bearer token permitted to fetch the feed | Required |
+| `LISTEN_ADDR` | HTTP listen address | `:8080` |
+| `DATA_DIR` | Persistent storage location | `data` locally, `/data` in Docker |
+| `MAX_BODY_BYTES` | Maximum upload size | `33554432` (32 MiB) |
+
+## Configure Health Auto Export
+
+1. Create a **REST API** automation with the URL `https://your-relay.example/ingest`.
+2. Select **Workouts**, **JSON**, and **Version 2**. Enable **Include Route Data** for GPS routes. Keep units unlocalized.
+3. Add the HTTP header `Authorization` with the value `Bearer YOUR_INGEST_TOKEN`.
+4. Tap **Run Now** to check delivery. Use **Manual Upload** to backfill longer periods. For large exports, shorten the date range or enable **Batch Requests**.
+
+The app's background execution depends on iOS. A successful upload is available for the next site build.
+
+[Health Auto Export REST API setup](https://help.healthyapps.dev/en/health-auto-export/automations/rest-api)
+
+## Endpoints
+
+| Method and path | Authorization | Response |
+| --- | --- | --- |
+| `POST /ingest` | Ingest token | `204` after saving a valid Workouts document or recognizing a byte-for-byte retry |
+| `GET /activities.json` | Read token | Complete export as `{ "updatedAt": ..., "activities": [...] }` |
+| `GET /healthz` | None | `204` when the server is ready |
+
+The feed contains activity IDs, sport kinds, start times in UTC, distances in kilometers, durations in minutes, and GPS points in `[longitude, latitude]` order. Optional fields include ascent, weather, city, and running best efforts when the export contains sufficient data. Place names are carried through when provided in the export. The feed follows the existing [blog activity schema](https://github.com/orangeboyChen/blog). As in the blog, outdoor runs, walks, and hikes under 2 km and unsupported sport names are omitted.
+
+Uploads are authenticated before the body is read. A malformed document returns `400`, a non-JSON content type returns `415`, and an oversized request returns `413`. If persistence fails, the relay returns `503` and keeps serving the previous feed. The relay stores original JSON files in `DATA_DIR/uploads` and replays them on restart. It merges workouts by ID and keeps the longer GPS route when a repeated workout contains fewer points.
+
+The normalized feed still includes complete GPS tracks. Any track included in a public static build will be accessible to visitors.
+
+### Send a test workout
+
+From a checkout with the relay running locally:
+
+```sh
+curl --fail-with-body \
+  --header "Authorization: Bearer $INGEST_TOKEN" \
+  --header 'Content-Type: application/json' \
+  --data-binary @testdata/workouts.json \
+  http://127.0.0.1:8080/ingest
+
+curl --fail-with-body \
+  --header "Authorization: Bearer $READ_TOKEN" \
+  http://127.0.0.1:8080/activities.json
+```
+
+### Fetch the feed during your site build
+
+Run this before Astro builds the site. Set `ACTIVITY_FEED_URL` to the authenticated HTTPS endpoint, and load `READ_TOKEN` from a build secret.
+
+```sh
+mkdir -p public/data
+curl --fail --silent --show-error --retry 3 --max-time 30 \
+  --header "Authorization: Bearer $READ_TOKEN" \
+  --output public/data/activities.json.tmp "$ACTIVITY_FEED_URL" &&
+  mv public/data/activities.json.tmp public/data/activities.json
+```
+
+## Develop and release
+
+The relay uses Go 1.25 or newer and has no third-party Go dependencies.
+
+```sh
+go run .
+go vet ./...
+go test -race -covermode=atomic -coverpkg=./... -coverprofile=coverage.out ./...
+./scripts/check-coverage.sh coverage.out
+```
+
+CI checks formatting, vet, race detection, and overall statement coverage of at least 90%. It also builds and smoke-tests the image on native Linux AMD64 and ARM64 runners.
+
+To publish a version, open **Actions → Release → Run workflow** on the default branch and enter a version such as `v1.0.0`. The workflow builds and tests each architecture on its matching GitHub-hosted runner, publishes a single versioned multi-architecture image to GHCR, and creates a GitHub Release with generated notes after verifying the image manifest. Pre-release tags such as `v1.1.0-rc.1` produce GitHub pre-releases.

@@ -133,4 +133,4 @@ To publish a version, open **Actions → Release → Run workflow** on the defau
 
 Automatic bumps use the highest stable Git tag by semantic version, with `v0.0.0` as the starting point for a repository without a stable tag. Explicit pre-releases such as `v1.3.0-rc.1` get a GitHub pre-release and a GHCR image tagged `1.3.0-rc.1`.
 
-The workflow builds and tests both architectures on native GitHub-hosted runners, publishes and verifies the multi-architecture GHCR image, and uses GitHub's generated release notes for the release body.
+The workflow builds both architectures on native GitHub-hosted runners and smoke-tests each image by pulling its GHCR digest. It adds the multi-architecture version tag once both digests pass and uses GitHub's generated release notes for the release body.

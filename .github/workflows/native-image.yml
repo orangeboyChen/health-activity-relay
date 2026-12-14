@@ -35,22 +35,33 @@ jobs:
         run: |
           test "$(uname -m)" = "$MACHINE"
           docker buildx create --use --driver docker-container
-      - name: Build the native image
+      - name: Build the native image for CI
+        if: ${{ !inputs.publish }}
         run: docker buildx build --platform "linux/$ARCH" --provenance=false --load --tag "$LOCAL_IMAGE" .
-      - name: Exercise ingest, recovery and export in Docker
-        run: ./scripts/smoke-image.sh "$LOCAL_IMAGE"
-      - name: Publish the verified platform by digest
+      - name: Build and push the native image by digest
+        id: platform
         if: inputs.publish
         env:
           GHCR_TOKEN: ${{ github.token }}
         run: |
-          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          image="ghcr.io/$(printf '%s' "$GITHUB_REPOSITORY" | LC_ALL=C tr '[:upper:]' '[:lower:]')"
           printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
           docker buildx build --platform "linux/$ARCH" --provenance=false \
             --output "type=image,name=$image,push-by-digest=true,name-canonical=true,push=true" \
             --metadata-file image-metadata.json .
-          jq -er '."containerimage.digest" | select(test("^sha256:[0-9a-f]{64}$"))' \
-            image-metadata.json > "digest-$ARCH"
+          digest=$(jq -er '."containerimage.digest" | select(test("^sha256:[0-9a-f]{64}$"))' image-metadata.json)
+          printf 'ref=%s@%s\n' "$image" "$digest" >> "$GITHUB_OUTPUT"
+      - name: Exercise ingest, recovery and export in Docker
+        env:
+          REGISTRY_IMAGE: ${{ steps.platform.outputs.ref }}
+        run: |
+          if [[ -n "$REGISTRY_IMAGE" ]]; then
+            docker pull --platform "linux/$ARCH" "$REGISTRY_IMAGE"
+            ./scripts/smoke-image.sh "$REGISTRY_IMAGE"
+            printf '%s\n' "${REGISTRY_IMAGE##*@}" > "digest-$ARCH"
+          else
+            ./scripts/smoke-image.sh "$LOCAL_IMAGE"
+          fi
       - uses: actions/upload-artifact@v7.0.2
         if: inputs.publish
         with:

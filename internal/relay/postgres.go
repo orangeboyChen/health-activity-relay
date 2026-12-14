@@ -17,37 +17,6 @@ import (
 	"time"
 )
 
-const schema = `
-CREATE TABLE IF NOT EXISTS relay_state (
-  id integer PRIMARY KEY CHECK (id = 1),
-  updated_at timestamptz
-);
-INSERT INTO relay_state(id) VALUES (1) ON CONFLICT DO NOTHING;
-CREATE TABLE IF NOT EXISTS relay_activities (
-  id text PRIMARY KEY,
-  data jsonb NOT NULL,
-  started timestamptz NOT NULL,
-  kind text NOT NULL,
-  distance double precision NOT NULL,
-  minutes double precision NOT NULL,
-  run_distance double precision NOT NULL,
-  run_seconds double precision NOT NULL,
-  deleted boolean NOT NULL DEFAULT false
-);
-CREATE INDEX IF NOT EXISTS relay_activity_started ON relay_activities(started);
-CREATE TABLE IF NOT EXISTS relay_originals (
-  id text PRIMARY KEY, object_key text NOT NULL, name text NOT NULL, type text NOT NULL
-);
-CREATE TABLE IF NOT EXISTS relay_sources (
-  source text NOT NULL, source_id text NOT NULL,
-  activity_id text NOT NULL REFERENCES relay_activities(id),
-  original_id text NOT NULL REFERENCES relay_originals(id),
-  PRIMARY KEY(source, source_id)
-);
-CREATE TABLE IF NOT EXISTS relay_passkeys (
-  id bytea PRIMARY KEY, credential jsonb NOT NULL
-);`
-
 var errNotFound = errors.New("activity or original file not found")
 var errMergeConflict = errors.New("merge target is no longer a matching activity")
 

@@ -35,7 +35,7 @@ Copy `.env.example` to `.env` and fill in the values for your deployment. The ap
 
 | Variable | Managed mode |
 | --- | --- |
-| `DATABASE_URL` | A dedicated PostgreSQL database. Setting it enables managed mode and initializes its tables. |
+| `DATABASE_URL` | A dedicated PostgreSQL database. Setting it enables managed mode and runs GORM migrations at startup. |
 | `S3_ENDPOINT`, `S3_BUCKET` | The RustFS or S3-compatible endpoint and an existing private bucket. |
 | `S3_ACCESS_KEY`, `S3_SECRET_KEY`, `S3_REGION` | Credentials scoped to the archive bucket and optional region. |
 | `ADMIN_ORIGIN` | The exact origin used to access `/admin/`, including any non-default port. Use HTTPS for remote access. `http://localhost` is supported for local trials. |
@@ -46,6 +46,14 @@ Copy `.env.example` to `.env` and fill in the values for your deployment. The ap
 | `ADMIN_BOOTSTRAP_TOKEN` | One-time token for enrolling the first administrator. Generate it with `openssl rand -hex 32`. |
 | `MAX_TCX_BYTES` | Maximum multipart upload size and total decompressed TCX bytes. Defaults to 64 MiB. |
 | `IMPORT_LEGACY_UPLOADS` | Set to `true` to import the old `DATA_DIR/uploads` archive in journal order at startup. |
+
+GORM creates or updates the relay tables at startup. The database role must own
+the relay schema objects and have permission to create tables in the selected
+schema. If the database itself is missing, the relay connects to the
+`postgres` maintenance database and creates it with the same role. This
+requires `CREATEDB` and access to `postgres`. On a shared PostgreSQL server, you
+can provision the database and its owner ahead of time with an administrator
+account and run the relay with an application role that has no `CREATEDB`.
 
 Open `/admin/` and use the setup token to create the first passkey. For a loopback-only trial, set `ADMIN_OPEN_SETUP=true` and use **Add a passkey** when you want to protect the page. The first registration closes open setup and disables the setup token. Use **Sign in with a passkey** on subsequent visits. The browser opens the passkey picker directly. Choose the production RP ID before enrolling. Changing it requires enrolling a credential for the new RP ID. Run one replica for browser sessions, which expire after twelve hours and end when the service restarts.
 

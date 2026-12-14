@@ -358,7 +358,7 @@ func TestManagedArchiveFailureAndClosedDatabase(t *testing.T) {
 	}
 	defer db.Close()
 	ctx := t.Context()
-	if _, err := db.ExecContext(ctx, schema); err != nil {
+	if err := migratePostgres(ctx, db); err != nil {
 		t.Fatal(err)
 	}
 	s := postgresStore{db: db, archive: unavailableArchive{}}

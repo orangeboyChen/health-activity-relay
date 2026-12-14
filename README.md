@@ -1,2 +1,136 @@
-# health-activity-relay
-A self-hosted Health Auto Export receiver and activity feed for static sites.
+# Health Activity Relay
+
+Health Activity Relay receives Health Auto Export Workouts JSON v2, saves the original uploads on your server, and serves a normalized `activities.json` feed for static sites. A site can fetch the feed during its existing build.
+
+## Run with Docker
+
+Replace `1.0.0` with a published GHCR image tag. If the GHCR package is private, sign in with an account that has permission to pull it.
+
+```sh
+export INGEST_TOKEN="$(openssl rand -hex 32)"
+export READ_TOKEN="$(openssl rand -hex 32)"
+docker run -d --name health-activity-relay \
+  -p 127.0.0.1:8080:8080 \
+  -v health-activity-relay:/data \
+  -e INGEST_TOKEN -e READ_TOKEN \
+  ghcr.io/orangeboychen/health-activity-relay:1.0.0
+```
+
+Put the service behind an HTTPS reverse proxy for phone uploads or remote builds. On Kubernetes, mount a writable persistent volume at `/data` for UID and GID `65532`. Use one writer for the data directory and a `Recreate` deployment strategy so Pods never overlap. Use a filesystem that supports syncing directory entries. Back up the volume if you want to keep the original exports.
+
+The ingest and read tokens are independent. Give the phone the ingest token and give the build only the read token. Store them as secrets on the systems that use them.
+
+| Environment variable | Description | Default |
+| --- | --- | --- |
+| `INGEST_TOKEN` | Bearer token permitted to submit exports | Required |
+| `READ_TOKEN` | Separate bearer token permitted to fetch the feed | Required |
+| `LISTEN_ADDR` | HTTP listen address | `:8080` |
+| `DATA_DIR` | Persistent storage location | `data` locally, `/data` in Docker |
+| `MAX_BODY_BYTES` | Maximum upload size | `33554432` (32 MiB) |
+
+
+## Enable the management page
+
+Copy `.env.example` to `.env` and fill in the values for your deployment. The application reads environment variables. With Docker, pass the file using `docker run --env-file .env` alongside the volume and port options above. In Kubernetes, use your application's ConfigMap and Secret to provide the same variables.
+
+| Variable | Managed mode |
+| --- | --- |
+| `DATABASE_URL` | A dedicated PostgreSQL database. Setting it enables managed mode and initializes its tables. |
+| `S3_ENDPOINT`, `S3_BUCKET` | The RustFS or S3-compatible endpoint and an existing private bucket. |
+| `S3_ACCESS_KEY`, `S3_SECRET_KEY`, `S3_REGION` | Credentials scoped to the archive bucket and optional region. |
+| `ADMIN_ORIGIN` | The exact origin used to access `/admin/`, including any non-default port. Use HTTPS for remote access. `http://localhost` is supported for local trials. |
+| `WEBAUTHN_RP_ID` | Optional Passkey RP ID. Defaults to the hostname in `ADMIN_ORIGIN`. An explicit value can also be a registrable parent domain. |
+| `WEBAUTHN_RP_DISPLAY_NAME` | Optional service name shown in Passkey prompts. Defaults to `Health Activity Relay`. |
+| `ACTIVITY_TIME_ZONE` | IANA time zone used for activity dates and year filters. Defaults to `UTC`. |
+| `ADMIN_OPEN_SETUP` | Allow access to the management page without signing in until the first passkey is enrolled. Keep the page on loopback or behind trusted access when enabled. Defaults to `false`. |
+| `ADMIN_BOOTSTRAP_TOKEN` | One-time token for enrolling the first administrator. Generate it with `openssl rand -hex 32`. |
+| `MAX_TCX_BYTES` | Maximum multipart upload size and total decompressed TCX bytes. Defaults to 64 MiB. |
+| `IMPORT_LEGACY_UPLOADS` | Set to `true` to import the old `DATA_DIR/uploads` archive in journal order at startup. |
+
+Open `/admin/` and use the setup token to create the first passkey. For a loopback-only trial, set `ADMIN_OPEN_SETUP=true` and use **Add a passkey** when you want to protect the page. The first registration closes open setup and disables the setup token. Use **Sign in with a passkey** on subsequent visits. The browser opens the passkey picker directly. Choose the production RP ID before enrolling. Changing it requires enrolling a credential for the new RP ID. Run one replica for browser sessions, which expire after twelve hours and end when the service restarts.
+
+In **Import activities**, choose or drop TCX files or ZIP archives. Preview lists valid activities, duplicates, and unreadable files. When an Apple Health activity has a similar start time, distance, and duration, select it to attach the TCX to that activity or leave the import separate. Confirm to save. Imports keep original TCX files downloadable in the activity list. Imported runs below 2 km are included in the managed feed. A site with its own distance cutoff needs to allow short activities to count them.
+
+The activity list shows 25 rows per page and filters by type, calendar year, and deletion status. Deleting an activity removes it from the feed and keeps it in the Deleted filter. Restoring it makes it visible again. Automatic reimports respect this state. The public site reflects changes after its next successful build.
+
+PostgreSQL stores normalized activities, source links, deletion state, and passkey records. RustFS stores gzip-compressed originals under content-addressed keys. The same bytes are saved once and each source activity is counted once. Back up PostgreSQL and the archive bucket together. The legacy filesystem mode remains available without `DATABASE_URL`.
+
+## Configure Health Auto Export
+
+1. Create a **REST API** automation with the URL `https://your-relay.example/ingest`.
+2. Select **Workouts**, **JSON**, and **Version 2**. Enable **Include Route Data** for GPS routes. Keep units unlocalized.
+3. Add the HTTP header `Authorization` with the value `Bearer YOUR_INGEST_TOKEN`.
+4. Tap **Run Now** to check delivery. Use **Manual Upload** to backfill longer periods. For large exports, shorten the date range or enable **Batch Requests**.
+
+The app's background execution depends on iOS. A successful upload is available for the next site build.
+
+[Health Auto Export REST API setup](https://help.healthyapps.dev/en/health-auto-export/automations/rest-api)
+
+## Endpoints
+
+| Method and path | Authorization | Response |
+| --- | --- | --- |
+| `POST /ingest` | Ingest token | `204` after saving a valid Workouts document or recognizing a byte-for-byte retry |
+| `GET /activities.json` | Read token | Complete export as `{ "updatedAt": ..., "activities": [...] }` |
+| `GET /healthz` | None | `204` when the server is ready |
+
+The feed contains activity IDs, sport kinds, start times in UTC, distances in kilometers, durations in minutes, and GPS points in `[longitude, latitude]` order. Optional fields include ascent, weather, city, and running best efforts when the export contains sufficient data. Place names are carried through when provided in the export. The feed follows the existing [blog activity schema](https://github.com/orangeboyChen/blog). As in the blog, outdoor runs, walks, and hikes under 2 km and unsupported sport names are omitted.
+
+Uploads are authenticated before the body is read. A malformed document returns `400`, a non-JSON content type returns `415`, and an oversized request returns `413`. If persistence fails, the relay returns `503` and keeps serving the previous feed. The relay stores original JSON files in `DATA_DIR/uploads` and replays them on restart. It merges workouts by ID and keeps the longer GPS route when a repeated outdoor workout contains fewer points. It also preserves the city associated with a retained route when the newer export has no city. A running workout re-exported without split data keeps its previously calculated best efforts when its start time, distance, and duration match.
+
+The normalized feed still includes complete GPS tracks. Any track included in a public static build will be accessible to visitors.
+
+### Send a test workout
+
+From a checkout with the relay running locally:
+
+```sh
+curl --fail-with-body \
+  --header "Authorization: Bearer $INGEST_TOKEN" \
+  --header 'Content-Type: application/json' \
+  --data-binary @testdata/workouts.json \
+  http://127.0.0.1:8080/ingest
+
+curl --fail-with-body \
+  --header "Authorization: Bearer $READ_TOKEN" \
+  http://127.0.0.1:8080/activities.json
+```
+
+### Fetch the feed during your site build
+
+Run this before Astro builds the site. Set `ACTIVITY_FEED_URL` to the authenticated HTTPS endpoint, and load `READ_TOKEN` from a build secret.
+
+```sh
+mkdir -p public/data
+curl --fail --silent --show-error --retry 3 --max-time 30 \
+  --header "Authorization: Bearer $READ_TOKEN" \
+  --output public/data/activities.json.tmp "$ACTIVITY_FEED_URL" &&
+  mv public/data/activities.json.tmp public/data/activities.json
+```
+
+## Develop and release
+
+The relay uses Go 1.25 or newer. The integration tests use PostgreSQL and RustFS.
+
+```sh
+go run .
+go vet ./...
+go test -race -covermode=atomic -coverpkg=./... -coverprofile=coverage.out ./...
+./scripts/check-coverage.sh coverage.out
+```
+
+Set TEST_DATABASE_URL to a disposable PostgreSQL database and TEST_S3_ENDPOINT to a disposable RustFS service with the relay-test / relay-test-secret test credentials to run the same integration and coverage checks locally. Tests create and remove their own schema and bucket.
+
+CI checks formatting, vet, race detection, and overall statement coverage of at least 90%. It also builds and smoke-tests the image on native Linux AMD64 and ARM64 runners.
+
+To publish a version, open **Actions → Release → Run workflow** on the default branch. Enter a version such as `v1.2.3` or `1.2.3`, or leave the version empty and select a bump. An explicit version takes precedence over the bump.
+
+| Bump | Starting at `v1.2.3` | GitHub title and tag | GHCR image tag |
+| --- | --- | --- | --- |
+| Major | Increment the first component | `v2.0.0` | `2.0.0` |
+| Minor | Increment the second component | `v1.3.0` | `1.3.0` |
+| Patch | Increment the third component | `v1.2.4` | `1.2.4` |
+
+Automatic bumps use the highest stable Git tag by semantic version, with `v0.0.0` as the starting point for a repository without a stable tag. Explicit pre-releases such as `v1.3.0-rc.1` get a GitHub pre-release and a GHCR image tagged `1.3.0-rc.1`.
+
+The workflow builds both architectures on native GitHub-hosted runners and smoke-tests each image by pulling its GHCR digest. It adds the multi-architecture version tag once both digests pass and uses GitHub's generated release notes for the release body.

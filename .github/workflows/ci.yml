@@ -1,0 +1,22 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  go:
+    name: Go checks and coverage
+    uses: ./.github/workflows/go-checks.yml
+
+  image:
+    name: Native image smoke tests
+    uses: ./.github/workflows/native-image.yml

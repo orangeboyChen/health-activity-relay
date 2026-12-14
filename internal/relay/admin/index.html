@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Activity log</title>
+  <link rel="stylesheet" href="style.css">
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <header class="top">
+    <a href="/admin/" class="brand">Activity log</a>
+    <div id="session" class="actions" hidden><button id="add-key">Add a passkey</button><button id="logout">Sign out</button></div>
+  </header>
+  <main>
+    <p id="notice" role="status" hidden></p>
+    <section id="auth" class="entry" hidden>
+      <h1>Open your activity log.</h1>
+      <form id="enroll" hidden>
+        <label>Setup token<input id="token" type="password" autocomplete="off" required></label>
+        <button class="primary">Create passkey</button>
+      </form>
+      <button class="primary" id="login" hidden>Sign in with a passkey</button>
+    </section>
+    <div id="workspace" hidden>
+      <section class="entry import">
+        <div><h1>Import activities</h1><p>Upload Joyrun TCX files or a ZIP containing them.</p></div>
+        <form id="upload">
+          <label class="drop" id="drop">Drop files or choose files<input id="files" type="file" accept=".tcx,.zip" multiple></label>
+          <button class="primary" id="preview-button">Preview import</button>
+        </form>
+      </section>
+      <section id="preview" hidden>
+        <h2>Review import</h2><ul id="problems"></ul><div id="incoming"></div>
+        <button class="primary" id="commit">Import activities</button><button id="cancel">Cancel</button>
+      </section>
+      <section class="ledger">
+        <div class="section-header">
+          <h2>Activities</h2>
+          <div class="filters">
+            <div class="filter-control"><label for="kind-filter">Type</label><select id="kind-filter"><option value="">All types</option></select></div>
+            <div class="filter-control"><label for="year-filter">Year</label><select id="year-filter"><option value="">All years</option></select></div>
+            <div class="filter-control"><label for="filter">Status</label><select id="filter"><option value="active">Active</option><option value="deleted">Deleted</option><option value="all">All</option></select></div>
+          </div>
+        </div>
+        <p id="empty" hidden></p>
+        <div id="activities"></div>
+        <nav id="pagination" aria-label="Activity pages" hidden>
+          <p id="page-range" aria-live="polite"></p>
+          <div class="actions">
+            <button id="previous-page">Previous</button>
+            <button id="next-page">Next</button>
+          </div>
+        </nav>
+      </section>
+    </div>
+  </main>
+</body>
+</html>

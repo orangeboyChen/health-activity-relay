@@ -1,0 +1,7 @@
+/data/
+/coverage.out
+/health-activity-relay
+
+/.env
+/.env.*
+!/.env.example

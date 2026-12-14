@@ -1,0 +1,385 @@
+package relay
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"math"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+)
+
+type point [2]float64
+
+type city struct {
+	Name      string  `json:"name"`
+	Longitude float64 `json:"longitude"`
+	Latitude  float64 `json:"latitude"`
+}
+
+type activity struct {
+	ID              string         `json:"id"`
+	Kind            string         `json:"kind"`
+	Title           string         `json:"title"`
+	Date            time.Time      `json:"date"`
+	DistanceKM      float64        `json:"distanceKm"`
+	DurationMinutes float64        `json:"durationMinutes"`
+	Temperature     *float64       `json:"temperatureCelsius,omitempty"`
+	Humidity        *float64       `json:"humidityPercent,omitempty"`
+	AirQualityIndex *float64       `json:"airQualityIndex,omitempty"`
+	AscentMeters    *float64       `json:"ascentMeters,omitempty"`
+	City            *city          `json:"city,omitempty"`
+	Place           string         `json:"place,omitempty"`
+	BestEfforts     map[string]int `json:"bestEfforts,omitempty"`
+	Route           []point        `json:"route"`
+
+	runSource runMeasurements
+}
+
+type runMeasurements struct {
+	distanceKM      float64
+	durationSeconds float64
+}
+
+type quantity struct {
+	Value *float64 `json:"qty"`
+	Units string   `json:"units"`
+}
+
+type split struct {
+	Target quantity `json:"targetDistance"`
+	Items  []struct {
+		Metrics struct {
+			Distance quantity `json:"distance"`
+		} `json:"metrics"`
+		ElapsedTime float64 `json:"elapsedDuration"`
+	} `json:"items"`
+}
+
+type coordinate struct {
+	Longitude *float64 `json:"longitude"`
+	Latitude  *float64 `json:"latitude"`
+}
+
+type workout struct {
+	ID              string                     `json:"id"`
+	Name            string                     `json:"name"`
+	Start           string                     `json:"start"`
+	Indoor          bool                       `json:"isIndoor"`
+	Distance        quantity                   `json:"distance"`
+	Duration        float64                    `json:"duration"`
+	Temperature     quantity                   `json:"temperature"`
+	Humidity        quantity                   `json:"humidity"`
+	Elevation       quantity                   `json:"elevationUp"`
+	AirQualityIndex json.RawMessage            `json:"airQualityIndex"`
+	AirQuality      json.RawMessage            `json:"airQuality"`
+	AQI             json.RawMessage            `json:"aqi"`
+	Metadata        map[string]json.RawMessage `json:"metadata"`
+	Route           []coordinate               `json:"route"`
+	City            json.RawMessage            `json:"city"`
+	Place           string                     `json:"place"`
+	Splits          []split                    `json:"splits"`
+}
+
+var workoutKinds = map[string]string{
+	"Running": "run", "Outdoor Run": "run", "跑步": "run", "户外 跑步": "run",
+	"Indoor Run": "treadmill", "Indoor Running": "treadmill", "Treadmill Run": "treadmill",
+	"Treadmill Running": "treadmill", "室内 跑步": "treadmill", "室内跑步": "treadmill", "跑步机": "treadmill",
+	"Hiking": "hike", "Hike": "hike", "Outdoor Hike": "hike", "徒步": "hike",
+	"户外 徒步": "hike", "登山": "hike", "健行": "hike",
+	"Walking": "walk", "Outdoor Walk": "walk", "户外 步行": "walk", "户外步行": "walk",
+	"Indoor Walk": "indoor_walk", "Indoor Walking": "indoor_walk", "室内 步行": "indoor_walk", "室内步行": "indoor_walk",
+	"Volleyball": "volleyball", "排球": "volleyball",
+	"Swimming": "swim", "Pool Swim": "swim", "Open Water Swim": "swim", "游泳": "swim",
+	"Traditional Strength Training": "strength", "传统力量训练": "strength",
+	"Yoga": "yoga", "瑜伽": "yoga", "Elliptical": "elliptical", "椭圆机": "elliptical",
+	"Stair Climbing": "stair", "Stair Stepper": "stair", "爬楼机": "stair", "踏步机": "stair",
+}
+
+var distanceUnits = map[string]float64{"m": 0.001, "km": 1, "mi": 1.609344}
+var elevationUnits = map[string]float64{"m": 1, "ft": 0.3048}
+
+func parseWorkouts(body []byte) ([]activity, error) {
+	return parseWorkoutRange(body, 2)
+}
+
+func parseWorkoutRange(body []byte, minimumDistance float64) ([]activity, error) {
+	var document struct {
+		Data *struct {
+			Workouts json.RawMessage `json:"workouts"`
+		} `json:"data"`
+		Workouts json.RawMessage `json:"workouts"`
+	}
+	if err := json.Unmarshal(body, &document); err != nil {
+		return nil, err
+	}
+	raw := document.Workouts
+	if document.Data != nil && len(document.Data.Workouts) != 0 {
+		raw = document.Data.Workouts
+	}
+	if len(raw) == 0 || raw[0] != '[' {
+		return nil, errors.New("expected a Workouts JSON array")
+	}
+	var records []json.RawMessage
+	if err := json.Unmarshal(raw, &records); err != nil {
+		return nil, err
+	}
+	activities := make([]activity, 0, len(records))
+	for _, record := range records {
+		var source workout
+		if err := json.Unmarshal(record, &source); err != nil {
+			continue
+		}
+		if item, valid := source.withMinimumDistance(minimumDistance); valid {
+			activities = append(activities, item)
+		}
+	}
+	return activities, nil
+}
+
+func (source workout) withMinimumDistance(minimumDistance float64) (activity, bool) {
+	name := strings.TrimSpace(source.Name)
+	kind := workoutKinds[name]
+	if source.Indoor {
+		switch {
+		case kind == "run":
+			kind = "treadmill"
+		case kind == "walk":
+			kind = "indoor_walk"
+		}
+	}
+	id := strings.TrimSpace(source.ID)
+	date := parseDate(source.Start)
+	if id == "" || kind == "" || date.IsZero() || source.Duration <= 0 {
+		return activity{}, false
+	}
+	distance, _ := source.Distance.convert(distanceUnits)
+	track := isTrackKind(kind)
+	if track && (distance <= 0 || distance < minimumDistance) {
+		return activity{}, false
+	}
+	result := activity{
+		ID: id, Kind: kind, Title: name, Date: date,
+		DurationMinutes: math.Round(source.Duration / 60),
+		Route:           []point{},
+		Temperature:     source.temperature(),
+		AirQualityIndex: source.airQuality(),
+		Place:           strings.TrimSpace(source.Place),
+	}
+	if humidity, ok := source.Humidity.convert(map[string]float64{"%": 1}); ok {
+		result.Humidity = rounded(humidity)
+	}
+	if elevation, ok := source.Elevation.convert(elevationUnits); ok {
+		result.AscentMeters = rounded(elevation)
+	}
+	if kind == "run" {
+		result.runSource = runMeasurements{distanceKM: distance, durationSeconds: source.Duration}
+		result.BestEfforts = bestEfforts(source.Splits)
+	}
+	if track || kind == "swim" || kind == "indoor_walk" || kind == "treadmill" {
+		if distance < math.MaxFloat64/10000 {
+			distance = math.Round(distance*10000) / 10000
+		}
+		result.DistanceKM = distance
+	}
+	if track {
+		for _, location := range source.Route {
+			if p, ok := location.point(); ok {
+				result.Route = append(result.Route, p)
+			}
+		}
+	}
+	result.City = workoutCity(source.City, result.Route)
+	return result, true
+}
+
+func isTrackKind(kind string) bool {
+	return kind == "run" || kind == "walk" || kind == "hike"
+}
+
+func parseDate(input string) time.Time {
+	for _, layout := range []string{
+		time.RFC3339Nano, "2006-01-02 15:04:05 -0700", "2006-01-02 15:04:05 -07:00",
+		"2006-01-02 15:04:05", "2006-01-02T15:04:05",
+	} {
+		if date, err := time.Parse(layout, input); err == nil {
+			return date.UTC()
+		}
+	}
+	return time.Time{}
+}
+
+func (q quantity) convert(units map[string]float64) (float64, bool) {
+	factor, ok := units[q.Units]
+	if !ok || q.Value == nil {
+		return 0, false
+	}
+	result := *q.Value * factor
+	if result < 0 || math.IsInf(result, 0) {
+		return 0, false
+	}
+	return result, true
+}
+
+func rounded(value float64) *float64 {
+	result := math.Round(value)
+	return &result
+}
+
+func (source workout) temperature() *float64 {
+	if source.Temperature.Value == nil {
+		return nil
+	}
+	value := *source.Temperature.Value
+	switch source.Temperature.Units {
+	case "degC":
+		return rounded(value)
+	case "degF":
+		return rounded((value - 32) / 9 * 5)
+	default:
+		return nil
+	}
+}
+
+func (source workout) airQuality() *float64 {
+	for _, raw := range []json.RawMessage{source.AirQualityIndex, source.AirQuality, source.AQI, source.Metadata["HKAirQualityIndex"]} {
+		if len(raw) == 0 {
+			continue
+		}
+		if raw[0] == '{' {
+			var field struct {
+				Value json.RawMessage `json:"qty"`
+			}
+			if json.Unmarshal(raw, &field) != nil {
+				continue
+			}
+			raw = field.Value
+		}
+		value, err := strconv.ParseFloat(string(bytes.Trim(raw, `"`)), 64)
+		if err == nil && value >= 0 && value <= 500 {
+			return rounded(value)
+		}
+	}
+	return nil
+}
+
+func (location coordinate) point() (point, bool) {
+	if location.Longitude == nil || location.Latitude == nil {
+		return point{}, false
+	}
+	longitude, latitude := *location.Longitude, *location.Latitude
+	return point{longitude, latitude}, longitude >= -180 && longitude <= 180 && latitude >= -90 && latitude <= 90
+}
+
+var cityRegions = []struct {
+	city
+	west, south, east, north float64
+}{
+	{city{"深圳", 114.06, 22.55}, 113.74, 22.43, 114.65, 22.86},
+	{city{"香港", 114.17, 22.3}, 113.83, 22.14, 114.43, 22.42},
+	{city{"广州", 113.26, 23.13}, 112.85, 22.55, 114.07, 23.55},
+	{city{"杭州", 120.15, 30.27}, 119.32, 29.85, 120.8, 30.86},
+	{city{"上海", 121.47, 31.23}, 120.85, 30.65, 122.1, 31.88},
+	{city{"北京", 116.4, 39.9}, 115.4, 39.4, 117.6, 41.1},
+	{city{"成都", 104.07, 30.67}, 103.3, 30.2, 104.9, 31.5},
+}
+
+func workoutCity(raw json.RawMessage, route []point) *city {
+	var location struct {
+		coordinate
+		Name string `json:"name"`
+	}
+	if len(raw) > 0 && raw[0] == '{' && json.Unmarshal(raw, &location) == nil {
+		p, valid := location.point()
+		if name := strings.TrimSpace(location.Name); valid && name != "" {
+			return &city{name, p[0], p[1]}
+		}
+	}
+	if len(route) == 0 {
+		return nil
+	}
+	midpoint := route[len(route)/2]
+	var label string
+	if json.Unmarshal(raw, &label) == nil && strings.TrimSpace(label) != "" {
+		return &city{strings.TrimSpace(label), midpoint[0], midpoint[1]}
+	}
+	for _, region := range cityRegions {
+		if midpoint[0] >= region.west && midpoint[0] <= region.east &&
+			midpoint[1] >= region.south && midpoint[1] <= region.north {
+			return &region.city
+		}
+	}
+	return nil
+}
+
+type effortPoint struct {
+	distance, seconds float64
+}
+
+func bestEfforts(splits []split) map[string]int {
+	index := slices.IndexFunc(splits, func(s split) bool {
+		return s.Target.Units == "km" && s.Target.Value != nil && *s.Target.Value == 1 && len(s.Items) != 0
+	})
+	if index < 0 {
+		return nil
+	}
+	points := []effortPoint{{}}
+	for _, item := range splits[index].Items {
+		distance, valid := item.Metrics.Distance.convert(distanceUnits)
+		if !valid || distance <= 0 || item.ElapsedTime <= 0 {
+			return nil
+		}
+		prev := points[len(points)-1]
+		next := effortPoint{prev.distance + distance, prev.seconds + item.ElapsedTime}
+		if math.IsInf(next.distance, 0) || math.IsInf(next.seconds, 0) || next.distance <= prev.distance {
+			return nil
+		}
+		points = append(points, next)
+	}
+	total := points[len(points)-1].distance
+	targets := map[string]float64{"5k": 5, "10k": 10, "half": 21.0975, "full": 42.195}
+	result := make(map[string]int)
+	for key, target := range targets {
+		if total+0.001 < target {
+			continue
+		}
+		minimum := math.Inf(1)
+		lastStart := max(0, total-target)
+		for _, p := range points {
+			for _, start := range []float64{p.distance, p.distance - target} {
+				start = max(0, min(lastStart, start))
+				duration := effortTime(points, start+target) - effortTime(points, start)
+				minimum = min(minimum, duration)
+			}
+		}
+		if rounded := math.Round(minimum); rounded > 0 && rounded < float64(math.MaxInt) {
+			result[key] = int(rounded)
+		}
+	}
+	return result
+}
+
+func effortTime(points []effortPoint, distance float64) float64 {
+	index, _ := slices.BinarySearchFunc(points, distance, func(p effortPoint, target float64) int {
+		switch {
+		case p.distance < target:
+			return -1
+		case p.distance > target:
+			return 1
+		default:
+			return 0
+		}
+	})
+	switch index {
+	case 0:
+		return 0
+	case len(points):
+		return points[len(points)-1].seconds
+	default:
+		start, end := points[index-1], points[index]
+		fraction := (distance - start.distance) / (end.distance - start.distance)
+		return start.seconds + (end.seconds-start.seconds)*fraction
+	}
+}

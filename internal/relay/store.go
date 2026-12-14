@@ -30,7 +30,7 @@ type store struct {
 	records   map[string]activity
 	seen      map[[sha256.Size]byte]struct{}
 	sequence  uint64
-	snapshot  atomic.Pointer[[]byte]
+	snapshot  atomic.Pointer[feedSnapshot]
 	pending   *pendingUpload
 
 	syncArchive func(string) error
@@ -39,7 +39,7 @@ type store struct {
 type pendingUpload struct {
 	digest   [sha256.Size]byte
 	updates  map[string]activity
-	snapshot []byte
+	snapshot *feedSnapshot
 }
 
 func openStore(dataDir string) (*store, error) {
@@ -132,14 +132,25 @@ func (s *store) save(body []byte, items []activity) error {
 
 	timestamp := time.Now().UTC().Truncate(time.Millisecond)
 	updates, feedChanged := changedActivities(s.records, items)
-	var snapshot []byte
+	var snapshot *feedSnapshot
 	if feedChanged {
 		next := maps.Clone(s.records)
 		maps.Copy(next, updates)
-		var err error
-		snapshot, err = makeSnapshot(next, &timestamp)
+		rebuilt, err := makeSnapshot(next, &timestamp)
 		if err != nil {
 			return err
+		}
+		snapshot = &rebuilt
+	} else {
+		current := *s.snapshot.Load()
+		for id, item := range updates {
+			if previous, exists := s.records[id]; exists {
+				current.counts[previous.feedStatus()]--
+			}
+			current.counts[item.feedStatus()]++
+		}
+		if current.counts != s.snapshot.Load().counts {
+			snapshot = &current
 		}
 	}
 	sequence := s.sequence + 1
@@ -165,7 +176,7 @@ func (s *store) commitPending() error {
 	s.seen[s.pending.digest] = struct{}{}
 	maps.Copy(s.records, s.pending.updates)
 	if snapshot := s.pending.snapshot; snapshot != nil {
-		s.snapshot.Store(&snapshot)
+		s.snapshot.Store(snapshot)
 	}
 	s.pending = nil
 	return nil
@@ -187,7 +198,7 @@ func changedActivities(current map[string]activity, items []activity) (map[strin
 			}
 		}
 		if item.Kind == "run" && previous.Kind == "run" && item.BestEfforts == nil &&
-			previous.Date.Equal(item.Date) && previous.runSource == item.runSource {
+			previous.Date.Equal(item.Date) && previous.measurements == item.measurements {
 			item.BestEfforts = previous.BestEfforts
 		}
 		updates[item.ID] = item
@@ -195,21 +206,36 @@ func changedActivities(current map[string]activity, items []activity) (map[strin
 	feedChanged := false
 	for id, item := range updates {
 		previous, exists := current[id]
-		sameRunSource := previous.runSource == item.runSource
-		previous.runSource = item.runSource
-		if !exists || !reflect.DeepEqual(previous, item) {
-			feedChanged = true
-		} else if sameRunSource {
+		wasPublished := exists && previous.feedStatus() == feedIncluded
+		isPublished := item.feedStatus() == feedIncluded
+		sameMeasurements := previous.measurements == item.measurements
+		previousDistance, previousMinutes := previous.DistanceKM, previous.DurationMinutes
+		if wasPublished && isPublished && !sameMeasurements {
+			previousDistance, previousMinutes = feedMetrics(previous.Kind, previous.DistanceKM, previous.DurationMinutes, previous.measurements)
+		}
+		previous.measurements = item.measurements
+		recordChanged := !exists || !reflect.DeepEqual(previous, item)
+		metricsChanged := false
+		if !recordChanged && !sameMeasurements && wasPublished && isPublished {
+			distance, minutes := feedMetrics(item.Kind, item.DistanceKM, item.DurationMinutes, item.measurements)
+			metricsChanged = distance != previousDistance || minutes != previousMinutes
+		}
+		feedChanged = feedChanged || wasPublished != isPublished || (isPublished && (recordChanged || metricsChanged))
+		if !recordChanged && sameMeasurements {
 			delete(updates, id)
 		}
 	}
 	return updates, feedChanged
 }
 
-func makeSnapshot(records map[string]activity, updatedAt *time.Time) ([]byte, error) {
-	items := slices.Collect(maps.Values(records))
-	if items == nil {
-		items = []activity{}
+func makeSnapshot(records map[string]activity, updatedAt *time.Time) (feedSnapshot, error) {
+	snapshot := feedSnapshot{}
+	items := []activity{}
+	for _, item := range records {
+		if snapshot.counts.include(item.feedStatus()) {
+			item.DistanceKM, item.DurationMinutes = feedMetrics(item.Kind, item.DistanceKM, item.DurationMinutes, item.measurements)
+			items = append(items, item)
+		}
 	}
 	slices.SortFunc(items, func(a, b activity) int {
 		if order := b.Date.Compare(a.Date); order != 0 {
@@ -217,7 +243,9 @@ func makeSnapshot(records map[string]activity, updatedAt *time.Time) ([]byte, er
 		}
 		return strings.Compare(a.ID, b.ID)
 	})
-	return json.Marshal(activityFeed{UpdatedAt: updatedAt, Activities: items})
+	body, err := json.Marshal(activityFeed{UpdatedAt: updatedAt, Activities: items})
+	snapshot.body = body
+	return snapshot, err
 }
 
 func archiveUpload(directory, name string, body []byte) error {
@@ -285,6 +313,6 @@ func (s *store) ingestBody(_ context.Context, body []byte) error {
 	return s.save(body, items)
 }
 
-func (s *store) loadFeed(_ context.Context) ([]byte, error) {
+func (s *store) loadFeed(_ context.Context) (feedSnapshot, error) {
 	return *s.snapshot.Load(), nil
 }

@@ -4,6 +4,9 @@ const distance = new Intl.NumberFormat(undefined, { maximumFractionDigits: 2 });
 let selected = [];
 let activityPage = 1;
 let pendingList;
+let deletingActivities = false;
+const activityCheckboxes = new Map();
+const selectedActivityIDs = new Set();
 let suggestions = new Map();
 
 async function api(path, options) {
@@ -84,12 +87,145 @@ function selectOptions(select, values, placeholder, label = value => value) {
   select.value = current;
 }
 
+function activityQuery() {
+  return new URLSearchParams({
+    page: activityPage,
+    status: find("filter").value,
+    kind: find("kind-filter").value,
+    year: find("year-filter").value,
+  });
+}
+
+function saveFilters() {
+  const url = new URL(location.href);
+  for (const [key, value] of activityQuery()) {
+    if (!value || (key === "status" && value === "active") || (key === "page" && value === "1")) {
+      url.searchParams.delete(key);
+    } else {
+      url.searchParams.set(key, value);
+    }
+  }
+  history.replaceState(history.state, "", url);
+}
+
+function restoreFilters() {
+  const query = new URLSearchParams(location.search);
+  const status = query.get("status");
+  if (["active", "hidden", "deleted", "all"].includes(status)) find("filter").value = status;
+  const kind = query.get("kind");
+  if (kind && Object.hasOwn(activityKinds, kind)) {
+    const select = find("kind-filter");
+    select.add(new Option(activityKinds[kind], kind));
+    select.value = kind;
+  }
+  const year = Number(query.get("year"));
+  if (Number.isInteger(year) && year >= 1 && year <= 9999) {
+    const select = find("year-filter");
+    select.add(new Option(String(year), String(year)));
+    select.value = String(year);
+  }
+  const page = Number(query.get("page"));
+  if (Number.isInteger(page) && page >= 1 && page <= 2147483647) activityPage = page;
+}
+
+function updateSelection() {
+  const count = selectedActivityIDs.size;
+  const total = activityCheckboxes.size;
+  find("bulk-actions").hidden = total === 0;
+  find("select-page").checked = total > 0 && count === total;
+  find("select-page").indeterminate = count > 0 && count < total;
+  find("select-page").disabled = deletingActivities;
+  find("delete-selected").disabled = count === 0 || deletingActivities;
+  find("selection-count").textContent = count ? distance.format(count) + " selected" : "";
+  for (const checkbox of activityCheckboxes.values()) checkbox.disabled = deletingActivities;
+}
+
+function clearSelection() {
+  for (const checkbox of activityCheckboxes.values()) {
+    checkbox.checked = false;
+    checkbox.disabled = true;
+  }
+  activityCheckboxes.clear();
+  selectedActivityIDs.clear();
+  updateSelection();
+}
+
+async function deleteActivities(ids) {
+  if (!ids.length || deletingActivities) return;
+  const count = ids.length;
+  const prompt = count === 1
+    ? "Delete this activity? You can restore it from Deleted."
+    : "Delete " + distance.format(count) + " selected activities? You can restore them from Deleted.";
+  if (!window.confirm(prompt)) return;
+  deletingActivities = true;
+  updateSelection();
+  try {
+    await api("activities/bulk-delete", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ids }),
+    });
+    await loadActivities();
+    feedback(count === 1 ? "Activity deleted." : distance.format(count) + " activities deleted.");
+  } finally {
+    deletingActivities = false;
+    updateSelection();
+  }
+}
+
+find("select-page").onchange = (event) => {
+  selectedActivityIDs.clear();
+  for (const [id, checkbox] of activityCheckboxes) {
+    checkbox.checked = event.target.checked;
+    if (checkbox.checked) selectedActivityIDs.add(id);
+  }
+  updateSelection();
+};
+find("delete-selected").onclick = () => {
+  deleteActivities([...selectedActivityIDs]).catch(error => feedback(error.message, true));
+};
+
+const tcxKinds = {
+  run: "Outdoor running", walk: "Outdoor walking", hike: "Hiking",
+};
+
+function activityTypeEditor(item, path) {
+  const editor = node("div");
+  editor.className = "activity-type-editor";
+  const label = node("label", "Activity type");
+  const select = node("select");
+  select.setAttribute("aria-label", "Activity type for " + item.title);
+  if (!Object.hasOwn(tcxKinds, item.kind)) {
+    const current = new Option(activityKinds[item.kind] ?? item.kind, item.kind);
+    current.disabled = true;
+    select.append(current);
+  }
+  for (const [kind, text] of Object.entries(tcxKinds)) select.add(new Option(text, kind));
+  select.value = item.kind;
+  label.append(select);
+  const save = node("button", "Save type");
+  save.disabled = true;
+  select.onchange = () => { save.disabled = select.value === item.kind; };
+  save.onclick = action(save, async () => {
+    await api(path + "/kind", {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ kind: select.value }),
+    });
+    feedback("Activity type updated.");
+    await loadActivities();
+  });
+  editor.append(label, save);
+  return editor;
+}
+
 function renderActivities(page) {
   const visible = page.items;
   const filtered = find("kind-filter").value || find("year-filter").value;
   find("empty").hidden = visible.length > 0;
+  const emptyStatus = { deleted: "No deleted activities.", hidden: "No hidden activities." };
   find("empty").textContent = filtered ? "No activities match these filters."
-    : find("filter").value === "deleted" ? "No deleted activities." : "No activities to show.";
+    : emptyStatus[find("filter").value] ?? "No activities to show.";
   find("pagination").hidden = page.total === 0;
   if (page.total) {
     const first = (page.page - 1) * page.limit + 1;
@@ -101,7 +237,7 @@ function renderActivities(page) {
   find("next-page").disabled = page.page >= page.pages;
   find("activities").replaceChildren(...visible.map((item) => {
     const row = node("article");
-    row.className = "row";
+    row.className = "row activity-row";
     const sources = node("div");
     const uniqueFiles = new Map(item.sources.map((source) => [source.file, source.type]));
     for (const [id, type] of uniqueFiles) {
@@ -110,31 +246,55 @@ function renderActivities(page) {
       link.href = "api/files/" + encodeURIComponent(id);
       sources.append(link);
     }
-    const button = node("button", item.deleted ? "Restore" : "Delete");
-    button.onclick = action(button, async () => {
-      const url = "activities/" + encodeURIComponent(item.id);
-      await api(item.deleted ? url + "/restore" : url, {
-        method: item.deleted ? "POST" : "DELETE",
-      });
+    const title = node("div");
+    title.className = "activity-title";
+    if (!item.deleted) {
+      const checkbox = node("input");
+      checkbox.type = "checkbox";
+      checkbox.setAttribute("aria-label", "Select " + item.title);
+      checkbox.onchange = () => {
+        if (checkbox.checked) selectedActivityIDs.add(item.id);
+        else selectedActivityIDs.delete(item.id);
+        updateSelection();
+      };
+      activityCheckboxes.set(item.id, checkbox);
+      title.append(checkbox);
+    }
+    title.append(node("strong", item.title));
+    if (item.hidden && !item.deleted) title.append(node("small", "Hidden"));
+
+    const actions = node("div");
+    actions.className = "actions activity-actions";
+    const path = "activities/" + encodeURIComponent(item.id);
+    const state = node("button", item.deleted ? "Restore" : item.hidden ? "Show" : "Hide");
+    state.onclick = action(state, async () => {
+      const command = item.deleted ? "restore" : item.hidden ? "show" : "hide";
+      await api(path + "/" + command, { method: "POST" });
       await loadActivities();
     });
-    row.append(node("strong", item.title), node("small", summary(item)), sources, button);
+    actions.append(state);
+    if (!item.deleted) {
+      const remove = node("button", "Delete");
+      remove.className = "danger";
+      remove.onclick = action(remove, () => deleteActivities([item.id]));
+      actions.append(remove);
+    }
+    row.append(title, node("small", summary(item)), sources, actions);
+    if (!item.deleted && [...uniqueFiles.values()].includes("tcx")) {
+      row.append(activityTypeEditor(item, path));
+    }
     return row;
   }));
+  updateSelection();
 }
 
 async function loadActivities() {
+  clearSelection();
   pendingList?.abort();
   pendingList = new AbortController();
   const signal = pendingList.signal;
-  const query = new URLSearchParams({
-    page: activityPage,
-    status: find("filter").value,
-    kind: find("kind-filter").value,
-    year: find("year-filter").value,
-  });
   try {
-    const page = await api("activities?" + query, { signal });
+    const page = await api("activities?" + activityQuery(), { signal });
     if (signal.aborted) return;
     activityPage = page.page;
     date = new Intl.DateTimeFormat(undefined, {
@@ -143,6 +303,7 @@ async function loadActivities() {
     selectOptions(find("kind-filter"), page.kinds, "All types", kind => activityKinds[kind] || kind);
     selectOptions(find("year-filter"), page.years, "All years");
     renderActivities(page);
+    saveFilters();
   } catch (error) {
     if (!signal.aborted) throw error;
   }
@@ -218,17 +379,21 @@ find("cancel").onclick = () => { find("preview").hidden = true; };
 for (const field of ["filter", "year-filter", "kind-filter"]) {
   find(field).onchange = () => {
     activityPage = 1;
+    saveFilters();
     loadActivities().catch(error => feedback(error.message, true));
   };
 }
 for (const [id, delta] of [["previous-page", -1], ["next-page", 1]]) {
   const button = find(id);
   button.onclick = async () => {
+    const previous = activityPage;
     activityPage += delta;
+    saveFilters();
     try {
       await loadActivities();
     } catch (error) {
-      activityPage -= delta;
+      activityPage = previous;
+      saveFilters();
       feedback(error.message, true);
     }
   };
@@ -252,4 +417,5 @@ async function start() {
   if (status.signedIn) await loadActivities();
   else if (!status.enrolled && !status.canBootstrap) feedback("Set an administrator setup token to enroll the first passkey.", true);
 }
+restoreFilters();
 start().catch((error) => feedback(error.message, true));

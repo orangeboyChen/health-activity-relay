@@ -35,10 +35,10 @@ type activity struct {
 	BestEfforts     map[string]int `json:"bestEfforts,omitempty"`
 	Route           []point        `json:"route"`
 
-	runSource runMeasurements
+	measurements activityMeasurements
 }
 
-type runMeasurements struct {
+type activityMeasurements struct {
 	distanceKM      float64
 	durationSeconds float64
 }
@@ -102,10 +102,6 @@ var distanceUnits = map[string]float64{"m": 0.001, "km": 1, "mi": 1.609344}
 var elevationUnits = map[string]float64{"m": 1, "ft": 0.3048}
 
 func parseWorkouts(body []byte) ([]activity, error) {
-	return parseWorkoutRange(body, 2)
-}
-
-func parseWorkoutRange(body []byte, minimumDistance float64) ([]activity, error) {
 	var document struct {
 		Data *struct {
 			Workouts json.RawMessage `json:"workouts"`
@@ -132,14 +128,14 @@ func parseWorkoutRange(body []byte, minimumDistance float64) ([]activity, error)
 		if err := json.Unmarshal(record, &source); err != nil {
 			continue
 		}
-		if item, valid := source.withMinimumDistance(minimumDistance); valid {
+		if item, valid := source.normalize(); valid {
 			activities = append(activities, item)
 		}
 	}
 	return activities, nil
 }
 
-func (source workout) withMinimumDistance(minimumDistance float64) (activity, bool) {
+func (source workout) normalize() (activity, bool) {
 	name := strings.TrimSpace(source.Name)
 	kind := workoutKinds[name]
 	if source.Indoor {
@@ -157,7 +153,7 @@ func (source workout) withMinimumDistance(minimumDistance float64) (activity, bo
 	}
 	distance, _ := source.Distance.convert(distanceUnits)
 	track := isTrackKind(kind)
-	if track && (distance <= 0 || distance < minimumDistance) {
+	if track && distance <= 0 {
 		return activity{}, false
 	}
 	result := activity{
@@ -167,6 +163,7 @@ func (source workout) withMinimumDistance(minimumDistance float64) (activity, bo
 		Temperature:     source.temperature(),
 		AirQualityIndex: source.airQuality(),
 		Place:           strings.TrimSpace(source.Place),
+		measurements:    activityMeasurements{distanceKM: distance, durationSeconds: source.Duration},
 	}
 	if humidity, ok := source.Humidity.convert(map[string]float64{"%": 1}); ok {
 		result.Humidity = rounded(humidity)
@@ -175,7 +172,6 @@ func (source workout) withMinimumDistance(minimumDistance float64) (activity, bo
 		result.AscentMeters = rounded(elevation)
 	}
 	if kind == "run" {
-		result.runSource = runMeasurements{distanceKM: distance, durationSeconds: source.Duration}
 		result.BestEfforts = bestEfforts(source.Splits)
 	}
 	if track || kind == "swim" || kind == "indoor_walk" || kind == "treadmill" {

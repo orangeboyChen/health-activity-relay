@@ -85,6 +85,7 @@ func parseTCX(file original) (importFile, error) {
 			ID: id, Kind: kind, Title: item.Sport, Date: start,
 			DistanceKM: metres / 1000, DurationMinutes: seconds / 60,
 			City: workoutCity(nil, route), Route: route,
+			measurements: activityMeasurements{distanceKM: metres / 1000, durationSeconds: seconds},
 		}
 		result.Workouts = append(result.Workouts, incoming{Item: normalized, Key: id})
 	}

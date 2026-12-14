@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"mime"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 	_ "time/tzdata"
@@ -59,8 +60,12 @@ func (a *adminService) mount(root *http.ServeMux) {
 	sub.HandleFunc("GET /admin/api/activities", a.requireAdmin(a.activities))
 	sub.HandleFunc("POST /admin/api/import/preview", a.requireAdmin(a.upload(false)))
 	sub.HandleFunc("POST /admin/api/import", a.requireAdmin(a.upload(true)))
-	sub.HandleFunc("DELETE /admin/api/activities/{id}", a.requireAdmin(a.deleteActivity(true)))
-	sub.HandleFunc("POST /admin/api/activities/{id}/restore", a.requireAdmin(a.deleteActivity(false)))
+	sub.HandleFunc("DELETE /admin/api/activities/{id}", a.requireAdmin(a.updateActivity(deletedFlag, true)))
+	sub.HandleFunc("POST /admin/api/activities/{id}/restore", a.requireAdmin(a.updateActivity(deletedFlag, false)))
+	sub.HandleFunc("POST /admin/api/activities/{id}/hide", a.requireAdmin(a.updateActivity(hiddenFlag, true)))
+	sub.HandleFunc("POST /admin/api/activities/{id}/show", a.requireAdmin(a.updateActivity(hiddenFlag, false)))
+	sub.HandleFunc("PATCH /admin/api/activities/{id}/kind", a.requireAdmin(a.updateKind))
+	sub.HandleFunc("POST /admin/api/activities/bulk-delete", a.requireAdmin(a.bulkDelete))
 	sub.HandleFunc("GET /admin/api/files/{id}", a.requireAdmin(a.file))
 	root.Handle("/admin/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
@@ -123,6 +128,10 @@ func (a *adminService) failed(w http.ResponseWriter, err error) {
 		http.Error(w, "the selected activity changed; preview the import again", 409)
 		return
 	}
+	if errors.Is(err, errDeletedActivity) || errors.Is(err, errActivityWithoutTCX) {
+		http.Error(w, err.Error(), http.StatusConflict)
+		return
+	}
 	a.logger.Error("management operation failed", "error", err)
 	http.Error(w, "management service is temporarily unavailable", 503)
 }
@@ -140,15 +149,56 @@ func (a *adminService) activities(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	_, _ = w.Write(items)
 }
-func (a *adminService) deleteActivity(deleted bool) http.HandlerFunc {
+func (a *adminService) updateActivity(flag activityFlag, value bool) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if err := a.store.setDeleted(r.Context(), r.PathValue("id"), deleted); err != nil {
-			a.failed(w, err)
-			return
-		}
-		w.WriteHeader(http.StatusNoContent)
+		a.applyActivityFlag(w, r, []string{r.PathValue("id")}, flag, value)
 	}
 }
+
+func (a *adminService) updateKind(w http.ResponseWriter, r *http.Request) {
+	var change struct {
+		Kind string `json:"kind"`
+	}
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1024))
+	if err != nil || json.Unmarshal(body, &change) != nil || !isTrackKind(change.Kind) {
+		http.Error(w, "choose outdoor running, outdoor walking, or hiking", http.StatusBadRequest)
+		return
+	}
+	started := time.Now()
+	if err := a.store.setActivityKind(r.Context(), r.PathValue("id"), change.Kind); err != nil {
+		a.failed(w, err)
+		return
+	}
+	a.logger.InfoContext(r.Context(), "activity type saved", "kind", change.Kind, "elapsed", time.Since(started))
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (a *adminService) bulkDelete(w http.ResponseWriter, r *http.Request) {
+	var batch struct {
+		IDs []string `json:"ids"`
+	}
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 128*1024))
+	if err != nil || json.Unmarshal(body, &batch) != nil ||
+		len(batch.IDs) == 0 || len(batch.IDs) > 100 || slices.Contains(batch.IDs, "") {
+		http.Error(w, "provide 1 to 100 activity IDs", http.StatusBadRequest)
+		return
+	}
+	slices.Sort(batch.IDs)
+	a.applyActivityFlag(w, r, slices.Compact(batch.IDs), deletedFlag, true)
+}
+
+func (a *adminService) applyActivityFlag(w http.ResponseWriter, r *http.Request, ids []string, flag activityFlag, value bool) {
+	started := time.Now()
+	changed, err := a.store.setActivityFlag(r.Context(), ids, flag, value)
+	if err != nil {
+		a.failed(w, err)
+		return
+	}
+	a.logger.InfoContext(r.Context(), "activity state updated",
+		"flag", string(flag), "value", value, "requested", len(ids), "changed", changed, "elapsed", time.Since(started))
+	w.WriteHeader(http.StatusNoContent)
+}
+
 func (a *adminService) file(w http.ResponseWriter, r *http.Request) {
 	file, data, err := a.store.download(r.Context(), r.PathValue("id"))
 	if err != nil {
@@ -168,6 +218,7 @@ type fileProblem struct {
 
 func (a *adminService) upload(commit bool) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		started := time.Now()
 		files, merges, err := readImport(w, r, a.limit)
 		if err != nil {
 			var max *http.MaxBytesError
@@ -197,6 +248,12 @@ func (a *adminService) upload(commit bool) http.HandlerFunc {
 				a.failed(w, err)
 				return
 			}
+			activities := 0
+			for _, file := range ready {
+				activities += len(file.Workouts)
+			}
+			a.logger.InfoContext(r.Context(), "TCX import processed", "files", len(ready),
+				"rejected_files", len(problems), "activities", activities, "elapsed", time.Since(started))
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}

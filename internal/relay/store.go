@@ -1,6 +1,7 @@
 package relay
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -272,4 +273,18 @@ func syncDirectory(path string) error {
 	}
 	defer directory.Close()
 	return directory.Sync()
+}
+
+var errInvalidWorkout = errors.New("invalid Workout JSON")
+
+func (s *store) ingestBody(_ context.Context, body []byte) error {
+	items, err := parseWorkouts(body)
+	if err != nil {
+		return errInvalidWorkout
+	}
+	return s.save(body, items)
+}
+
+func (s *store) loadFeed(_ context.Context) ([]byte, error) {
+	return *s.snapshot.Load(), nil
 }

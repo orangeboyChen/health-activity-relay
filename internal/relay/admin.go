@@ -1,0 +1,214 @@
+package relay
+
+import (
+	"embed"
+	"encoding/json"
+	"errors"
+	"io"
+	"io/fs"
+	"log/slog"
+	"mime"
+	"net/http"
+	"strings"
+)
+
+//go:embed admin
+var adminFiles embed.FS
+
+type adminService struct {
+	store  postgresStore
+	keys   *passkeys
+	logger *slog.Logger
+	origin string
+	limit  int64
+}
+
+func newAdmin(store postgresStore, config ManagementConfig, logger *slog.Logger) (*adminService, error) {
+	keys, err := newPasskeys(store.db, config)
+	if err != nil {
+		return nil, err
+	}
+	return &adminService{store: store, keys: keys, logger: logger, origin: strings.TrimSuffix(config.Origin, "/"), limit: config.TCXLimit}, nil
+}
+
+func (a *adminService) mount(root *http.ServeMux) {
+	sub := http.NewServeMux()
+	files, _ := fs.Sub(adminFiles, "admin")
+	sub.Handle("GET /admin/{$}", http.StripPrefix("/admin/", http.FileServerFS(files)))
+	for _, file := range []string{"app.js", "style.css"} {
+		sub.Handle("GET /admin/"+file, http.StripPrefix("/admin/", http.FileServerFS(files)))
+	}
+	sub.HandleFunc("GET /admin/api/status", a.status)
+	sub.HandleFunc("POST /admin/api/register/begin", a.keys.begin(true))
+	sub.HandleFunc("POST /admin/api/register/finish", a.keys.finish(true))
+	sub.HandleFunc("POST /admin/api/login/begin", a.keys.begin(false))
+	sub.HandleFunc("POST /admin/api/login/finish", a.keys.finish(false))
+	sub.HandleFunc("POST /admin/api/logout", a.keys.end)
+	sub.HandleFunc("GET /admin/api/activities", a.requireAdmin(a.activities))
+	sub.HandleFunc("POST /admin/api/import/preview", a.requireAdmin(a.upload(false)))
+	sub.HandleFunc("POST /admin/api/import", a.requireAdmin(a.upload(true)))
+	sub.HandleFunc("DELETE /admin/api/activities/{id}", a.requireAdmin(a.deleteActivity(true)))
+	sub.HandleFunc("POST /admin/api/activities/{id}/restore", a.requireAdmin(a.deleteActivity(false)))
+	sub.HandleFunc("GET /admin/api/files/{id}", a.requireAdmin(a.file))
+	root.Handle("/admin/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Content-Security-Policy", "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+		if r.Method != http.MethodGet && r.Method != http.MethodHead && r.Header.Get("Origin") != a.origin {
+			http.Error(w, "unexpected request origin", 403)
+			return
+		}
+		sub.ServeHTTP(w, r)
+	}))
+}
+
+func writeJSON(w http.ResponseWriter, value any) {
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(value)
+}
+func (a *adminService) requireAdmin(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !a.keys.signedIn(r) {
+			http.Error(w, "sign in with your passkey", 401)
+			return
+		}
+		next(w, r)
+	}
+}
+func (a *adminService) status(w http.ResponseWriter, r *http.Request) {
+	user, err := a.keys.user(r.Context())
+	if err != nil {
+		a.failed(w, err)
+		return
+	}
+	writeJSON(w, map[string]bool{"signedIn": a.keys.signedIn(r), "enrolled": len(user.keys) > 0, "canBootstrap": a.keys.bootstrap != ""})
+}
+func (a *adminService) failed(w http.ResponseWriter, err error) {
+	if errors.Is(err, errNotFound) {
+		http.Error(w, "activity or file not found", 404)
+		return
+	}
+	if errors.Is(err, errMergeConflict) {
+		http.Error(w, "the selected activity changed; preview the import again", 409)
+		return
+	}
+	a.logger.Error("management operation failed", "error", err)
+	http.Error(w, "management service is temporarily unavailable", 503)
+}
+func (a *adminService) activities(w http.ResponseWriter, r *http.Request) {
+	items, err := a.store.list(r.Context())
+	if err != nil {
+		a.failed(w, err)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_, _ = w.Write(items)
+}
+func (a *adminService) deleteActivity(deleted bool) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if err := a.store.setDeleted(r.Context(), r.PathValue("id"), deleted); err != nil {
+			a.failed(w, err)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}
+}
+func (a *adminService) file(w http.ResponseWriter, r *http.Request) {
+	file, data, err := a.store.download(r.Context(), r.PathValue("id"))
+	if err != nil {
+		a.failed(w, err)
+		return
+	}
+	defer data.Close()
+	w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": file.Name}))
+	w.Header().Set("Content-Type", "application/octet-stream")
+	_, _ = io.Copy(w, data)
+}
+
+type fileProblem struct {
+	Name    string `json:"name"`
+	Message string `json:"message"`
+}
+
+func (a *adminService) upload(commit bool) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		files, merges, err := readImport(w, r, a.limit)
+		if err != nil {
+			var max *http.MaxBytesError
+			if errors.Is(err, errImportLimit) || errors.As(err, &max) {
+				http.Error(w, "upload exceeds the import size or file limit", 413)
+			} else {
+				http.Error(w, err.Error(), 400)
+			}
+			return
+		}
+		ready := []importFile{}
+		problems := []fileProblem{}
+		for _, file := range files {
+			imported, err := parseTCX(file)
+			if err != nil {
+				problems = append(problems, fileProblem{file.Name, err.Error()})
+				continue
+			}
+			ready = append(ready, imported)
+		}
+		if commit {
+			if len(ready) == 0 {
+				http.Error(w, "the upload does not contain a valid TCX activity", 400)
+				return
+			}
+			if err := a.store.importFiles(r.Context(), "tcx", ready, merges); err != nil {
+				a.failed(w, err)
+				return
+			}
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		items, err := a.store.preview(r.Context(), ready)
+		if err != nil {
+			a.failed(w, err)
+			return
+		}
+		writeJSON(w, map[string]any{"activities": items, "problems": problems})
+	}
+}
+
+func readImport(w http.ResponseWriter, r *http.Request, limit int64) ([]original, map[string]string, error) {
+	r.Body = http.MaxBytesReader(w, r.Body, limit)
+	multipart, err := r.MultipartReader()
+	if err != nil {
+		return nil, nil, errors.New("choose TCX or ZIP files to upload")
+	}
+	originals := []original{}
+	merges := map[string]string{}
+	remaining := limit
+	for {
+		part, err := multipart.NextPart()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return nil, nil, err
+		}
+		switch part.FormName() {
+		case "files":
+			data, err := io.ReadAll(part)
+			if err != nil {
+				return nil, nil, err
+			}
+			if err := collectTCX(part.FileName(), data, &remaining, &originals); err != nil {
+				return nil, nil, err
+			}
+		case "merges":
+			data, err := io.ReadAll(io.LimitReader(part, 64*1024+1))
+			if err != nil || len(data) > 64*1024 || json.Unmarshal(data, &merges) != nil {
+				return nil, nil, errors.New("invalid merge selection")
+			}
+		}
+		_ = part.Close()
+	}
+	if len(originals) == 0 {
+		return nil, nil, errors.New("the upload does not contain any TCX files")
+	}
+	return originals, merges, nil
+}

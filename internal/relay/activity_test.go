@@ -56,7 +56,7 @@ func TestRunningEfforts(t *testing.T) {
 	if err := json.Unmarshal([]byte(record), &input); err != nil {
 		t.Fatal(err)
 	}
-	result, ok := input.activity()
+	result, ok := input.withMinimumDistance(2)
 	if !ok || result.BestEfforts["5k"] != 1320 || result.BestEfforts["10k"] != 2820 ||
 		len(result.BestEfforts) != 2 {
 		t.Fatalf("wrong best efforts: %v", result.BestEfforts)

@@ -100,3 +100,17 @@ func TestServeHTTPAndShutdown(t *testing.T) {
 		t.Fatal("service did not shut down")
 	}
 }
+
+func TestRunDoesNotFallBackWithManagedConfiguration(t *testing.T) {
+	env := map[string]string{"DATABASE_URL": "postgres://invalid", "INGEST_TOKEN": "write", "READ_TOKEN": "read", "DATA_DIR": t.TempDir()}
+	get := func(key string) string { return env[key] }
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	env["MAX_TCX_BYTES"] = "invalid"
+	if err := run(t.Context(), get, logger); err == nil {
+		t.Fatal("invalid managed environment was accepted")
+	}
+	delete(env, "MAX_TCX_BYTES")
+	if err := run(t.Context(), get, logger); err == nil {
+		t.Fatal("incomplete managed storage configuration was accepted")
+	}
+}

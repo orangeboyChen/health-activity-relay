@@ -1,0 +1,43 @@
+:root {
+  color-scheme: light;
+  --paper: #f7f6ee;
+  --ink: #20281f;
+  --muted: #566454;
+  --line: #c9d0c0;
+  --sage: #e9efe1;
+  --green: #285844;
+  --rust: #8e4032;
+  font: 16px "Instrument Sans", "Avenir Next", system-ui, sans-serif;
+  color: var(--ink);
+  background: var(--paper);
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { margin: 0; }
+main, .top { padding: 1.25rem clamp(1rem, 5vw, 5rem); }
+main { max-width: 77rem; margin-inline: auto; }
+.top { display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid var(--line); gap: 1rem; }
+.brand { font-weight: 750; text-decoration: none; color: var(--ink); }
+.actions, form { display: flex; flex-wrap: wrap; gap: .65rem; align-items: end; }
+.entry { padding: clamp(1.25rem, 4vw, 2.5rem); margin-block: 1rem 2rem; background: var(--sage); border-left: 6px solid var(--green); }
+.import, .section-header { display: flex; align-items: center; justify-content: space-between; gap: 1rem; flex-wrap: wrap; }
+h1, h2, p { margin: 0 0 .55rem; }
+h1 { font-size: clamp(1.7rem, 4vw, 2.65rem); letter-spacing: -.04em; line-height: 1.05; }
+h2 { font-size: 1.35rem; }
+p, small { color: var(--muted); }
+button, input, select { font: inherit; }
+button, input, select, .drop { min-height: 2.55rem; padding: .45rem .72rem; border: 1px solid var(--line); border-radius: .3rem; background: var(--paper); color: var(--ink); }
+button, .drop, select { cursor: pointer; }
+button.primary { background: var(--green); color: #fff; border-color: var(--green); }
+button:disabled { opacity: .62; cursor: wait; }
+label { display: inline-flex; align-items: center; flex-wrap: wrap; gap: .45rem; }
+.drop { outline: 1px dashed var(--green); outline-offset: -.2rem; }
+.drop input { min-height: auto; padding: .2rem; border: 0; background: transparent; max-width: 13rem; }
+:focus-visible { outline: 2px solid var(--green); outline-offset: 3px; }
+#notice { padding: .75rem; border: 1px solid var(--line); }
+#notice.error, #problems { color: var(--rust); }
+#preview { padding: 1rem; margin-bottom: 2rem; border: 1px solid var(--line); }
+.row { display: grid; grid-template-columns: minmax(10rem,1.3fr) minmax(8rem,1fr) minmax(7rem,1fr) auto; column-gap: .7rem; row-gap: .35rem; align-items: center; padding: .75rem 0; border-top: 1px solid var(--line); }
+.row button { min-height: 2.2rem; }
+.row a { color: var(--green); }
+@media (max-width: 670px) { .row { grid-template-columns: 1fr 1fr; } .actions { font-size: .9rem; } }

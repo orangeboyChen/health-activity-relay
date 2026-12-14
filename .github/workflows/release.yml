@@ -44,19 +44,9 @@ jobs:
 
   checks:
     needs: validate
-    runs-on: ubuntu-24.04
     permissions:
       contents: read
-    steps:
-      - uses: actions/checkout@v7.0.1
-      - uses: actions/setup-go@v7.1.0
-        with:
-          go-version-file: go.mod
-          cache: false
-      - name: Verify tests and coverage
-        run: |
-          go test -race -covermode=atomic -coverpkg=./... -coverprofile=coverage.out ./...
-          ./scripts/check-coverage.sh coverage.out
+    uses: ./.github/workflows/go-checks.yml
 
   image:
     needs: checks

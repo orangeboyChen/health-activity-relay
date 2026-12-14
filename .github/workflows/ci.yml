@@ -15,26 +15,7 @@ defaults:
 jobs:
   go:
     name: Go checks and coverage
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v7.0.1
-      - uses: actions/setup-go@v7.1.0
-        with:
-          go-version-file: go.mod
-          cache: false
-      - name: Check formatting
-        run: |
-          unformatted=$(gofmt -l .)
-          if [[ -n "$unformatted" ]]; then
-            printf '%s\n' "$unformatted"
-            exit 1
-          fi
-      - name: Vet
-        run: go vet ./...
-      - name: Run unit tests with the race detector
-        run: go test -race -covermode=atomic -coverpkg=./... -coverprofile=coverage.out ./...
-      - name: Enforce 90 percent coverage
-        run: ./scripts/check-coverage.sh coverage.out | tee -a "$GITHUB_STEP_SUMMARY"
+    uses: ./.github/workflows/go-checks.yml
 
   image:
     name: Native image smoke tests

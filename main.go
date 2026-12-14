@@ -44,12 +44,24 @@ func run(ctx context.Context, env func(string) string, logger *slog.Logger) erro
 			return errors.New("MAX_BODY_BYTES must be a positive integer")
 		}
 	}
-	handler, err := relay.New(relay.Config{
-		DataDir:      dataDir,
-		IngestToken:  env("INGEST_TOKEN"),
-		ReadToken:    env("READ_TOKEN"),
-		MaxBodyBytes: limit,
-	}, logger)
+	config := relay.Config{
+		DataDir: dataDir, IngestToken: env("INGEST_TOKEN"),
+		ReadToken: env("READ_TOKEN"), MaxBodyBytes: limit,
+	}
+	management, err := relay.ManagementFromEnv(env)
+	if err != nil {
+		return err
+	}
+	var handler http.Handler
+	if management.DatabaseURL != "" {
+		var closeDatabase func()
+		handler, closeDatabase, err = relay.NewManaged(ctx, config, management, logger)
+		if closeDatabase != nil {
+			defer closeDatabase()
+		}
+	} else {
+		handler, err = relay.New(config, logger)
+	}
 	if err != nil {
 		return err
 	}

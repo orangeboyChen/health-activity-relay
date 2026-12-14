@@ -102,6 +102,10 @@ var distanceUnits = map[string]float64{"m": 0.001, "km": 1, "mi": 1.609344}
 var elevationUnits = map[string]float64{"m": 1, "ft": 0.3048}
 
 func parseWorkouts(body []byte) ([]activity, error) {
+	return parseWorkoutRange(body, 2)
+}
+
+func parseWorkoutRange(body []byte, minimumDistance float64) ([]activity, error) {
 	var document struct {
 		Data *struct {
 			Workouts json.RawMessage `json:"workouts"`
@@ -128,14 +132,14 @@ func parseWorkouts(body []byte) ([]activity, error) {
 		if err := json.Unmarshal(record, &source); err != nil {
 			continue
 		}
-		if item, valid := source.activity(); valid {
+		if item, valid := source.withMinimumDistance(minimumDistance); valid {
 			activities = append(activities, item)
 		}
 	}
 	return activities, nil
 }
 
-func (source workout) activity() (activity, bool) {
+func (source workout) withMinimumDistance(minimumDistance float64) (activity, bool) {
 	name := strings.TrimSpace(source.Name)
 	kind := workoutKinds[name]
 	if source.Indoor {
@@ -153,7 +157,7 @@ func (source workout) activity() (activity, bool) {
 	}
 	distance, _ := source.Distance.convert(distanceUnits)
 	track := isTrackKind(kind)
-	if track && distance < 2 {
+	if track && (distance <= 0 || distance < minimumDistance) {
 		return activity{}, false
 	}
 	result := activity{

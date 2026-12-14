@@ -4,3 +4,6 @@ data
 testdata
 coverage.out
 **/*_test.go
+
+.env
+.env.*

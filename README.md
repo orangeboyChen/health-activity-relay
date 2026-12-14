@@ -28,6 +28,29 @@ The ingest and read tokens are independent. Give the phone the ingest token and 
 | `DATA_DIR` | Persistent storage location | `data` locally, `/data` in Docker |
 | `MAX_BODY_BYTES` | Maximum upload size | `33554432` (32 MiB) |
 
+
+## Enable the management page
+
+Copy `.env.example` to `.env` and fill in the values for your deployment. The application reads environment variables. With Docker, pass the file using `docker run --env-file .env` alongside the volume and port options above. In Kubernetes, use your application's ConfigMap and Secret to provide the same variables.
+
+| Variable | Managed mode |
+| --- | --- |
+| `DATABASE_URL` | A dedicated PostgreSQL database. Setting it enables managed mode and initializes its tables. |
+| `S3_ENDPOINT`, `S3_BUCKET` | The RustFS or S3-compatible endpoint and an existing private bucket. |
+| `S3_ACCESS_KEY`, `S3_SECRET_KEY`, `S3_REGION` | Credentials scoped to the archive bucket and optional region. |
+| `ADMIN_ORIGIN` | The exact HTTPS origin used to access `/admin/`, including any non-default port. |
+| `ADMIN_BOOTSTRAP_TOKEN` | One-time token for enrolling the first administrator. Generate it with `openssl rand -hex 32`. |
+| `MAX_TCX_BYTES` | Maximum multipart upload size and total decompressed TCX bytes. Defaults to 64 MiB. |
+| `IMPORT_LEGACY_UPLOADS` | Set to `true` to import the old `DATA_DIR/uploads` archive in journal order at startup. |
+
+Open `/admin/` over HTTPS and use the setup token to create the first passkey. Then sign in with that passkey to add a backup passkey if needed. The setup token stops working after the first registration. Run one replica for browser sessions, which expire after twelve hours and end when the service restarts.
+
+In **Import activities**, choose or drop TCX files or ZIP archives. Preview lists valid activities, duplicates, and unreadable files. When an Apple Health activity has a similar start time, distance, and duration, select it to attach the TCX to that activity or leave the import separate. Confirm to save. Imports keep original TCX files downloadable in the activity list. Imported runs below 2 km are included in the managed feed. A site with its own distance cutoff needs to allow short activities to count them.
+
+Deleting an activity removes it from the feed and keeps it in the Deleted filter. Restoring it makes it visible again. Automatic reimports respect this state. The public site reflects changes after its next successful build.
+
+PostgreSQL stores normalized activities, source links, deletion state, and passkey records. RustFS stores gzip-compressed originals under content-addressed keys. The same bytes are saved once and each source activity is counted once. Back up PostgreSQL and the archive bucket together. The legacy filesystem mode remains available without `DATABASE_URL`.
+
 ## Configure Health Auto Export
 
 1. Create a **REST API** automation with the URL `https://your-relay.example/ingest`.
@@ -83,7 +106,7 @@ curl --fail --silent --show-error --retry 3 --max-time 30 \
 
 ## Develop and release
 
-The relay uses Go 1.25 or newer and has no third-party Go dependencies.
+The relay uses Go 1.25 or newer. The integration tests use PostgreSQL and RustFS.
 
 ```sh
 go run .
@@ -91,6 +114,8 @@ go vet ./...
 go test -race -covermode=atomic -coverpkg=./... -coverprofile=coverage.out ./...
 ./scripts/check-coverage.sh coverage.out
 ```
+
+Set TEST_DATABASE_URL to a disposable PostgreSQL database and TEST_S3_ENDPOINT to a disposable RustFS service with the relay-test / relay-test-secret test credentials to run the same integration and coverage checks locally. Tests create and remove their own schema and bucket.
 
 CI checks formatting, vet, race detection, and overall statement coverage of at least 90%. It also builds and smoke-tests the image on native Linux AMD64 and ARM64 runners.
 

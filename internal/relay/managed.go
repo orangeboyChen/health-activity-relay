@@ -1,0 +1,160 @@
+package relay
+
+import (
+	"bytes"
+	"context"
+	"database/sql"
+	"errors"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strconv"
+	"time"
+
+	_ "github.com/jackc/pgx/v5/stdlib"
+	"github.com/minio/minio-go/v7"
+	"github.com/minio/minio-go/v7/pkg/credentials"
+)
+
+type ManagementConfig struct {
+	DatabaseURL    string
+	Endpoint       string
+	Bucket         string
+	Region         string
+	AccessKey      string
+	SecretKey      string
+	Origin         string
+	BootstrapToken string
+	TCXLimit       int64
+	ImportLegacy   bool
+}
+
+// ManagementFromEnv supports the standalone filesystem relay when DATABASE_URL is absent.
+func ManagementFromEnv(env func(string) string) (ManagementConfig, error) {
+	c := ManagementConfig{
+		DatabaseURL: env("DATABASE_URL"), Endpoint: env("S3_ENDPOINT"),
+		Bucket: env("S3_BUCKET"), Region: env("S3_REGION"), AccessKey: env("S3_ACCESS_KEY"),
+		SecretKey: env("S3_SECRET_KEY"), Origin: env("ADMIN_ORIGIN"),
+		BootstrapToken: env("ADMIN_BOOTSTRAP_TOKEN"), TCXLimit: 64 * 1024 * 1024,
+	}
+	if c.DatabaseURL == "" {
+		return c, nil
+	}
+	if raw := env("MAX_TCX_BYTES"); raw != "" {
+		limit, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || limit <= 0 || limit == int64(^uint64(0)>>1) {
+			return c, errors.New("MAX_TCX_BYTES must be a positive integer below the maximum int64 value")
+		}
+		c.TCXLimit = limit
+	}
+	if raw := env("IMPORT_LEGACY_UPLOADS"); raw != "" {
+		enabled, err := strconv.ParseBool(raw)
+		if err != nil {
+			return c, errors.New("IMPORT_LEGACY_UPLOADS must be true or false")
+		}
+		c.ImportLegacy = enabled
+	}
+	if c.Region == "" {
+		c.Region = "us-east-1"
+	}
+	return c, nil
+}
+
+func NewManaged(ctx context.Context, config Config, c ManagementConfig, logger *slog.Logger) (http.Handler, func(), error) {
+	if err := validateConfig(config); err != nil {
+		return nil, nil, err
+	}
+	if c.BootstrapToken != "" && (c.BootstrapToken == config.IngestToken || c.BootstrapToken == config.ReadToken) {
+		return nil, nil, errors.New("the administrator setup token must be different from the relay API tokens")
+	}
+	objects, err := newS3Archive(c)
+	if err != nil {
+		return nil, nil, err
+	}
+	logger.Info("opening activity database")
+	db, err := sql.Open("pgx", c.DatabaseURL)
+	if err != nil {
+		return nil, nil, err
+	}
+	db.SetMaxOpenConns(10)
+	db.SetConnMaxLifetime(30 * time.Minute)
+	closeDB := func() { _ = db.Close() }
+	startup, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	if _, err = db.ExecContext(startup, schema); err != nil {
+		closeDB()
+		return nil, nil, err
+	}
+	s := postgresStore{db: db, archive: objects}
+	admin, err := newAdmin(s, c, logger)
+	if err == nil && c.ImportLegacy {
+		err = s.importLegacy(ctx, config.DataDir)
+	}
+	if err != nil {
+		closeDB()
+		return nil, nil, err
+	}
+	mux := relayMux(config, logger, s)
+	admin.mount(mux)
+	return mux, closeDB, nil
+}
+
+func (s postgresStore) importLegacy(ctx context.Context, dataDir string) error {
+	dir := filepath.Join(dataDir, "uploads")
+	files, err := os.ReadDir(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	for _, file := range files {
+		if file.IsDir() || filepath.Ext(file.Name()) != ".json" {
+			continue
+		}
+		body, err := os.ReadFile(filepath.Join(dir, file.Name()))
+		if err != nil {
+			return err
+		}
+		if err = s.ingestBody(ctx, body); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+type s3Archive struct {
+	client *minio.Client
+	bucket string
+}
+
+func parseServiceURL(raw string) (*url.URL, error) {
+	u, err := url.Parse(raw)
+	if err != nil || u.Hostname() == "" || u.User != nil ||
+		(u.Scheme != "http" && u.Scheme != "https") || (u.Path != "" && u.Path != "/") ||
+		u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+		return nil, errors.New("expected an HTTP or HTTPS origin")
+	}
+	return u, nil
+}
+func newS3Archive(c ManagementConfig) (s3Archive, error) {
+	u, err := parseServiceURL(c.Endpoint)
+	if err != nil || c.Bucket == "" || c.AccessKey == "" || c.SecretKey == "" {
+		return s3Archive{}, errors.New("set S3_ENDPOINT, S3_BUCKET, S3_ACCESS_KEY and S3_SECRET_KEY")
+	}
+	client, err := minio.New(u.Host, &minio.Options{
+		Creds: credentials.NewStaticV4(c.AccessKey, c.SecretKey, ""), Secure: u.Scheme == "https", Region: c.Region,
+		BucketLookup: minio.BucketLookupPath,
+	})
+	return s3Archive{client: client, bucket: c.Bucket}, err
+}
+func (a s3Archive) put(ctx context.Context, key string, data []byte) error {
+	_, err := a.client.PutObject(ctx, a.bucket, key, bytes.NewReader(data), int64(len(data)), minio.PutObjectOptions{ContentType: "application/gzip"})
+	return err
+}
+func (a s3Archive) get(ctx context.Context, key string) (io.ReadCloser, error) {
+	return a.client.GetObject(ctx, a.bucket, key, minio.GetObjectOptions{})
+}

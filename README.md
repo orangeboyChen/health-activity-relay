@@ -4,7 +4,7 @@ Health Activity Relay receives Health Auto Export Workouts JSON v2, saves the or
 
 ## Run with Docker
 
-Replace `v1.0.0` with a published release tag. If the GHCR package is private, sign in with an account that has permission to pull it.
+Replace `1.0.0` with a published GHCR image tag. If the GHCR package is private, sign in with an account that has permission to pull it.
 
 ```sh
 export INGEST_TOKEN="$(openssl rand -hex 32)"
@@ -13,7 +13,7 @@ docker run -d --name health-activity-relay \
   -p 127.0.0.1:8080:8080 \
   -v health-activity-relay:/data \
   -e INGEST_TOKEN -e READ_TOKEN \
-  ghcr.io/orangeboychen/health-activity-relay:v1.0.0
+  ghcr.io/orangeboychen/health-activity-relay:1.0.0
 ```
 
 Put the service behind an HTTPS reverse proxy for phone uploads or remote builds. On Kubernetes, mount a writable persistent volume at `/data` for UID and GID `65532`. Use one writer for the data directory and a `Recreate` deployment strategy so Pods never overlap. Use a filesystem that supports syncing directory entries. Back up the volume if you want to keep the original exports.
@@ -123,4 +123,14 @@ Set TEST_DATABASE_URL to a disposable PostgreSQL database and TEST_S3_ENDPOINT t
 
 CI checks formatting, vet, race detection, and overall statement coverage of at least 90%. It also builds and smoke-tests the image on native Linux AMD64 and ARM64 runners.
 
-To publish a version, open **Actions → Release → Run workflow** on the default branch and enter a version such as `v1.0.0`. The workflow builds and tests each architecture on its matching GitHub-hosted runner, publishes a single versioned multi-architecture image to GHCR, and creates a GitHub Release with generated notes after verifying the image manifest. Pre-release tags such as `v1.1.0-rc.1` produce GitHub pre-releases.
+To publish a version, open **Actions → Release → Run workflow** on the default branch. Enter a version such as `v1.2.3` or `1.2.3`, or leave the version empty and select a bump. An explicit version takes precedence over the bump.
+
+| Bump | Starting at `v1.2.3` | GitHub title and tag | GHCR image tag |
+| --- | --- | --- | --- |
+| Major | Increment the first component | `v2.0.0` | `2.0.0` |
+| Minor | Increment the second component | `v1.3.0` | `1.3.0` |
+| Patch | Increment the third component | `v1.2.4` | `1.2.4` |
+
+Automatic bumps use the highest stable Git tag by semantic version, with `v0.0.0` as the starting point for a repository without a stable tag. Explicit pre-releases such as `v1.3.0-rc.1` get a GitHub pre-release and a GHCR image tagged `1.3.0-rc.1`.
+
+The workflow builds and tests both architectures on native GitHub-hosted runners, publishes and verifies the multi-architecture GHCR image, and uses GitHub's generated release notes for the release body.

@@ -4,12 +4,20 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: Release version such as v1.0.0 or v1.1.0-rc.1
-        required: true
+        description: Optional explicit version such as v1.2.3
+        required: false
         type: string
+      bump:
+        description: Version component to increment when version is empty
+        type: choice
+        options:
+          - patch
+          - minor
+          - major
+        default: patch
 
 concurrency:
-  group: release-${{ inputs.version }}
+  group: release
   cancel-in-progress: false
 
 permissions: {}
@@ -25,22 +33,18 @@ jobs:
       contents: read
     env:
       VERSION: ${{ inputs.version }}
+      BUMP: ${{ inputs.bump || 'patch' }}
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      image_tag: ${{ steps.version.outputs.image_tag }}
+      prerelease: ${{ steps.version.outputs.prerelease }}
     steps:
       - uses: actions/checkout@v7.0.1
-      - name: Verify the version
+      - name: Resolve the release and image tags
+        id: version
         run: |
-          pattern='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?$'
-          if [[ ! "$VERSION" =~ $pattern || ${#VERSION} -gt 128 ]]; then
-            echo "Use a version such as v1.0.0 or v1.1.0-rc.1."
-            exit 1
-          fi
-          if git ls-remote --exit-code --tags origin "refs/tags/$VERSION"; then
-            echo "The version tag already exists."
-            exit 1
-          else
-            status=$?
-            [[ "$status" == 2 ]] || exit "$status"
-          fi
+          git ls-remote --refs --tags origin 'refs/tags/v*' |
+            python3 scripts/release_version.py --version="$VERSION" --bump="$BUMP" >> "$GITHUB_OUTPUT"
 
   checks:
     needs: validate
@@ -58,17 +62,29 @@ jobs:
       publish: true
 
   publish:
-    needs: image
+    needs: [validate, image]
     runs-on: ubuntu-24.04
     permissions:
       actions: read
       contents: write
       packages: write
     env:
-      VERSION: ${{ inputs.version }}
+      RELEASE_TAG: ${{ needs.validate.outputs.tag }}
+      IMAGE_TAG: ${{ needs.validate.outputs.image_tag }}
+      PRERELEASE: ${{ needs.validate.outputs.prerelease }}
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
     steps:
+      - uses: actions/checkout@v7.0.1
+      - name: Check the tag again before publishing
+        run: |
+          if git ls-remote --exit-code --refs --tags origin "refs/tags/$RELEASE_TAG"; then
+            echo "The release tag already exists."
+            exit 1
+          else
+            status=$?
+            [[ "$status" == 2 ]] || exit "$status"
+          fi
       - uses: actions/download-artifact@v8.0.2
         with:
           pattern: digest-*
@@ -77,19 +93,18 @@ jobs:
 
       - name: Publish and verify the multi-architecture GHCR tag
         run: |
-          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          image="ghcr.io/$(printf '%s' "$GITHUB_REPOSITORY" | LC_ALL=C tr '[:upper:]' '[:lower:]')"
           printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
-          docker buildx imagetools create --tag "$image:$VERSION" \
+          docker buildx imagetools create --tag "$image:$IMAGE_TAG" \
             "$image@$(cat digests/digest-amd64)" "$image@$(cat digests/digest-arm64)"
-          docker buildx imagetools inspect "$image:$VERSION" --raw |
+          docker buildx imagetools inspect "$image:$IMAGE_TAG" --raw |
             jq -e '[.manifests[].platform | "\(.os)/\(.architecture)"] | sort == ["linux/amd64", "linux/arm64"]'
 
       - name: Create the GitHub release
         run: |
-          image="ghcr.io/${GITHUB_REPOSITORY,,}"
           args=()
-          if [[ "$VERSION" == *-* ]]; then
+          if [[ "$PRERELEASE" == true ]]; then
             args+=(--prerelease)
           fi
-          gh release create "$VERSION" --target "$GITHUB_SHA" --title "$VERSION" \
-            --generate-notes --notes "Pull the container image from $image:$VERSION." "${args[@]}"
+          gh release create "$RELEASE_TAG" --target "$GITHUB_SHA" --title "$RELEASE_TAG" \
+            --generate-notes "${args[@]}"

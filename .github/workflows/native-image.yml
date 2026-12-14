@@ -57,4 +57,5 @@ jobs:
           name: digest-${{ matrix.arch }}
           path: digest-${{ matrix.arch }}
           if-no-files-found: error
+          overwrite: true
           retention-days: 1

@@ -22,12 +22,13 @@ type relayStateRow struct {
 func (relayStateRow) TableName() string { return "relay_state" }
 
 type relayActivityRow struct {
-	ID       string    `gorm:"type:text;primaryKey;index:relay_activity_timeline,priority:2;index:relay_activity_status_timeline,priority:3;index:relay_activity_kind_status_timeline,priority:4"`
-	Data     []byte    `gorm:"type:jsonb;not null"`
-	Started  time.Time `gorm:"type:timestamptz;not null;index:relay_activity_timeline,priority:1,sort:desc;index:relay_activity_status_timeline,priority:2,sort:desc;index:relay_activity_kind_status_timeline,priority:3,sort:desc"`
-	Kind     string    `gorm:"type:text;not null;index:relay_activity_kind_status_timeline,priority:1"`
-	Distance float64   `gorm:"type:double precision;not null"`
-	Minutes  float64   `gorm:"type:double precision;not null"`
+	ID           string    `gorm:"type:text;primaryKey;index:relay_activity_timeline,priority:2;index:relay_activity_status_timeline,priority:3;index:relay_activity_kind_status_timeline,priority:4"`
+	Data         []byte    `gorm:"type:jsonb;not null"`
+	Started      time.Time `gorm:"type:timestamptz;not null;index:relay_activity_timeline,priority:1,sort:desc;index:relay_activity_status_timeline,priority:2,sort:desc;index:relay_activity_kind_status_timeline,priority:3,sort:desc"`
+	Kind         string    `gorm:"type:text;not null;index:relay_activity_kind_status_timeline,priority:1"`
+	KindOverride string    `gorm:"type:text;not null;default:''"`
+	Distance     float64   `gorm:"type:double precision;not null"`
+	Minutes      float64   `gorm:"type:double precision;not null"`
 	// Keep the existing column names for upgrades from running-only measurements.
 	MeasuredDistanceKM      float64 `gorm:"column:run_distance;type:double precision;not null"`
 	MeasuredDurationSeconds float64 `gorm:"column:run_seconds;type:double precision;not null"`

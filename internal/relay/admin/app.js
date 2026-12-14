@@ -185,6 +185,40 @@ find("delete-selected").onclick = () => {
   deleteActivities([...selectedActivityIDs]).catch(error => feedback(error.message, true));
 };
 
+const tcxKinds = {
+  run: "Outdoor running", walk: "Outdoor walking", hike: "Hiking",
+};
+
+function activityTypeEditor(item, path) {
+  const editor = node("div");
+  editor.className = "activity-type-editor";
+  const label = node("label", "Activity type");
+  const select = node("select");
+  select.setAttribute("aria-label", "Activity type for " + item.title);
+  if (!Object.hasOwn(tcxKinds, item.kind)) {
+    const current = new Option(activityKinds[item.kind] ?? item.kind, item.kind);
+    current.disabled = true;
+    select.append(current);
+  }
+  for (const [kind, text] of Object.entries(tcxKinds)) select.add(new Option(text, kind));
+  select.value = item.kind;
+  label.append(select);
+  const save = node("button", "Save type");
+  save.disabled = true;
+  select.onchange = () => { save.disabled = select.value === item.kind; };
+  save.onclick = action(save, async () => {
+    await api(path + "/kind", {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ kind: select.value }),
+    });
+    feedback("Activity type updated.");
+    await loadActivities();
+  });
+  editor.append(label, save);
+  return editor;
+}
+
 function renderActivities(page) {
   const visible = page.items;
   const filtered = find("kind-filter").value || find("year-filter").value;
@@ -203,7 +237,7 @@ function renderActivities(page) {
   find("next-page").disabled = page.page >= page.pages;
   find("activities").replaceChildren(...visible.map((item) => {
     const row = node("article");
-    row.className = "row";
+    row.className = "row activity-row";
     const sources = node("div");
     const uniqueFiles = new Map(item.sources.map((source) => [source.file, source.type]));
     for (const [id, type] of uniqueFiles) {
@@ -246,6 +280,9 @@ function renderActivities(page) {
       actions.append(remove);
     }
     row.append(title, node("small", summary(item)), sources, actions);
+    if (!item.deleted && [...uniqueFiles.values()].includes("tcx")) {
+      row.append(activityTypeEditor(item, path));
+    }
     return row;
   }));
   updateSelection();

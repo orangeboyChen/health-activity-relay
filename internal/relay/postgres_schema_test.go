@@ -69,6 +69,9 @@ func TestPostgresMigratesPopulatedTablesAndIndexes(t *testing.T) {
 		"relay_activity_kind_status_timeline": "(kind, deleted, started DESC, id)",
 	}
 	migrator := old.Migrator()
+	if err := migrator.DropColumn(&relayActivityRow{}, "kind_override"); err != nil {
+		t.Fatal(err)
+	}
 	for name := range activityIndexes {
 		if err := migrator.DropIndex(&relayActivityRow{}, name); err != nil {
 			t.Fatal(err)

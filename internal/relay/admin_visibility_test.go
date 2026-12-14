@@ -80,3 +80,77 @@ func TestManagedFeedVisibilityAndBulkDelete(t *testing.T) {
 	send("POST", "/walk-fast/restore", "", 204)
 	assertFeedIDs(t, h, config.ReadToken, all...)
 }
+
+func TestManagedTCXKindCorrectionSurvivesHealthReimport(t *testing.T) {
+	config, c, _ := managedForTest(t)
+	c.OpenSetup, c.ImportLegacy = true, false
+	h, cleanup, err := NewManaged(t.Context(), config, c, slog.Default())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+
+	patch := func(kind string, want int) {
+		t.Helper()
+		req := httptest.NewRequest("PATCH", adminOrigin+"/admin/api/activities/smoke-run-001/kind",
+			strings.NewReader(`{"kind":"`+kind+`"}`))
+		req.Header.Set("Origin", adminOrigin)
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		if w.Code != want {
+			t.Fatalf("set kind %q returned %d, want %d: %s", kind, w.Code, want, w.Body)
+		}
+	}
+	patch("walk", 409)
+	patch("yoga", 400)
+
+	file := original{Name: "test.tcx", Data: []byte(sampleTCX)}
+	parsed, err := parseTCX(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	merges, err := json.Marshal(map[string]string{parsed.Workouts[0].Key: "smoke-run-001"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	content, body := uploadForm(t, "import", file.Name, file.Data, string(merges))
+	req := httptest.NewRequest("POST", adminOrigin+"/admin/api/import", body)
+	req.Header.Set("Origin", adminOrigin)
+	req.Header.Set("Content-Type", content)
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != 204 {
+		t.Fatalf("merge failed: %d %s", w.Code, w.Body)
+	}
+
+	assertType := func(kind string) {
+		t.Helper()
+		var feed activityFeed
+		if err := json.Unmarshal(export(t, h), &feed); err != nil {
+			t.Fatal(err)
+		}
+		if len(feed.Activities) != 1 || feed.Activities[0].ID != "smoke-run-001" || feed.Activities[0].Kind != kind {
+			t.Fatalf("incorrect exported type: %+v", feed)
+		}
+		pageReq := httptest.NewRequest("GET", adminOrigin+"/admin/api/activities?kind="+kind, nil)
+		pageRes := httptest.NewRecorder()
+		h.ServeHTTP(pageRes, pageReq)
+		var page listedActivityPage
+		if pageRes.Code != 200 || json.Unmarshal(pageRes.Body.Bytes(), &page) != nil ||
+			len(page.Items) != 1 || page.Items[0].Kind != kind {
+			t.Fatalf("incorrect type filter: %d %s", pageRes.Code, pageRes.Body)
+		}
+	}
+	patch("walk", 204)
+	patch("walk", 204)
+	assertType("walk")
+	reimport := strings.Replace(string(readFixture(t)), "1800", "1740", 1)
+	if result := request(h, "POST", "/ingest", config.IngestToken, "application/json", strings.NewReader(reimport)); result.Code != 204 {
+		t.Fatalf("reimport returned %d: %s", result.Code, result.Body)
+	}
+	assertType("walk")
+	patch("hike", 204)
+	assertType("hike")
+	patch("run", 204)
+	assertType("run")
+}

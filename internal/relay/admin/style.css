@@ -54,3 +54,14 @@ label { display: inline-flex; align-items: center; flex-wrap: wrap; gap: .45rem;
 .activity-actions { align-items: center; }
 .activity-title input, .bulk-actions input { min-height: auto; padding: 0; accent-color: var(--green); }
 .danger { color: var(--rust); }
+
+.activity-row > * { min-width: 0; }
+.activity-title strong { overflow-wrap: anywhere; }
+.activity-type-editor { display: flex; align-items: center; flex-wrap: wrap; gap: .5rem; grid-column: 1 / -1; }
+.activity-type-editor label { min-width: 0; }
+.activity-type-editor select { max-width: 100%; }
+@media (max-width: 670px) {
+  .activity-row { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+  .activity-row .activity-title, .activity-row .activity-actions { grid-column: 1 / -1; }
+  .activity-row button, .activity-type-editor select, .bulk-actions button { min-height: 2.75rem; }
+}

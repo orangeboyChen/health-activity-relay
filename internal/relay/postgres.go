@@ -134,23 +134,22 @@ func (s postgresStore) loadFeed(ctx context.Context) (feedSnapshot, error) {
 		// the selected IDs, ordered output and update timestamp consistent.
 		for batch := range slices.Chunk(ids, 1000) {
 			var published []relayActivityRow
-			if err := tx.Select("id", "data").Where(map[string]any{"id": batch}).
+			if err := tx.Select("id", "data", "kind_override").Where(map[string]any{"id": batch}).
 				Clauses(activityOrder()).Find(&published).Error; err != nil {
 				return err
 			}
 			for _, row := range published {
 				data := json.RawMessage(row.Data)
-				if metrics, ok := adjusted[row.ID]; ok {
-					var item map[string]json.RawMessage
-					if err := json.Unmarshal(data, &item); err != nil {
+				metrics, hasMetrics := adjusted[row.ID]
+				if hasMetrics || row.KindOverride != "" {
+					item, err := activityJSON(row)
+					if err != nil {
 						return err
 					}
-					if item == nil {
-						return errors.New("invalid stored activity")
+					if hasMetrics {
+						item["distanceKm"], _ = json.Marshal(metrics[0])
+						item["durationMinutes"], _ = json.Marshal(metrics[1])
 					}
-					item["distanceKm"], _ = json.Marshal(metrics[0])
-					item["durationMinutes"], _ = json.Marshal(metrics[1])
-					var err error
 					if data, err = json.Marshal(item); err != nil {
 						return err
 					}
@@ -255,7 +254,7 @@ func applyImport(tx *gorm.DB, source, object string, entry incoming, target stri
 func upsertActivity(tx *gorm.DB, item activity) (bool, error) {
 	var existing relayActivityRow
 	current := map[string]activity{}
-	err := tx.Select("data", "run_distance", "run_seconds", "deleted", "hidden").
+	err := tx.Select("data", "kind", "kind_override", "distance", "minutes", "run_distance", "run_seconds", "deleted", "hidden").
 		Take(&existing, clause.Eq{Column: "id", Value: item.ID}).Error
 	if err == nil {
 		var before activity
@@ -276,10 +275,17 @@ func upsertActivity(tx *gorm.DB, item activity) (bool, error) {
 	if err != nil {
 		return false, err
 	}
+	kind := item.Kind
+	if existing.KindOverride != "" {
+		kind = existing.KindOverride
+	}
 	row := relayActivityRow{
-		ID: item.ID, Data: data, Started: item.Date, Kind: item.Kind, Distance: item.DistanceKM,
+		ID: item.ID, Data: data, Started: item.Date, Kind: kind, Distance: item.DistanceKM,
 		Minutes: item.DurationMinutes, MeasuredDistanceKM: item.measurements.distanceKM,
 		MeasuredDurationSeconds: item.measurements.durationSeconds,
+	}
+	if existing.KindOverride != "" {
+		changed = existing.feedStatus() == feedIncluded || row.feedStatus() == feedIncluded
 	}
 	err = tx.Clauses(clause.OnConflict{
 		Columns:   []clause.Column{{Name: "id"}},

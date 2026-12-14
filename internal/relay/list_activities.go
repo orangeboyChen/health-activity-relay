@@ -120,7 +120,7 @@ func (s postgresStore) list(ctx context.Context, f activityList) ([]byte, error)
 		}
 
 		var rows []relayActivityRow
-		if err := matched.Select("id", "data", "deleted", "hidden").Clauses(activityOrder()).
+		if err := matched.Select("id", "data", "deleted", "hidden", "kind_override").Clauses(activityOrder()).
 			Limit(f.limit).Offset((page.Page - 1) * f.limit).Find(&rows).Error; err != nil {
 			return err
 		}
@@ -176,12 +176,9 @@ func activityPageItems(tx *gorm.DB, rows []relayActivityRow) ([]map[string]json.
 	}
 	items := make([]map[string]json.RawMessage, len(rows))
 	for i, row := range rows {
-		item := make(map[string]json.RawMessage)
-		if err := json.Unmarshal(row.Data, &item); err != nil {
+		item, err := activityJSON(row)
+		if err != nil {
 			return nil, err
-		}
-		if item == nil {
-			return nil, errors.New("invalid stored activity")
 		}
 		delete(item, "route")
 		item["deleted"] = json.RawMessage(strconv.FormatBool(row.Deleted))

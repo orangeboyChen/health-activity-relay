@@ -64,6 +64,7 @@ func (a *adminService) mount(root *http.ServeMux) {
 	sub.HandleFunc("POST /admin/api/activities/{id}/restore", a.requireAdmin(a.updateActivity(deletedFlag, false)))
 	sub.HandleFunc("POST /admin/api/activities/{id}/hide", a.requireAdmin(a.updateActivity(hiddenFlag, true)))
 	sub.HandleFunc("POST /admin/api/activities/{id}/show", a.requireAdmin(a.updateActivity(hiddenFlag, false)))
+	sub.HandleFunc("PATCH /admin/api/activities/{id}/kind", a.requireAdmin(a.updateKind))
 	sub.HandleFunc("POST /admin/api/activities/bulk-delete", a.requireAdmin(a.bulkDelete))
 	sub.HandleFunc("GET /admin/api/files/{id}", a.requireAdmin(a.file))
 	root.Handle("/admin/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -127,8 +128,8 @@ func (a *adminService) failed(w http.ResponseWriter, err error) {
 		http.Error(w, "the selected activity changed; preview the import again", 409)
 		return
 	}
-	if errors.Is(err, errDeletedActivity) {
-		http.Error(w, errDeletedActivity.Error(), http.StatusConflict)
+	if errors.Is(err, errDeletedActivity) || errors.Is(err, errActivityWithoutTCX) {
+		http.Error(w, err.Error(), http.StatusConflict)
 		return
 	}
 	a.logger.Error("management operation failed", "error", err)
@@ -152,6 +153,24 @@ func (a *adminService) updateActivity(flag activityFlag, value bool) http.Handle
 	return func(w http.ResponseWriter, r *http.Request) {
 		a.applyActivityFlag(w, r, []string{r.PathValue("id")}, flag, value)
 	}
+}
+
+func (a *adminService) updateKind(w http.ResponseWriter, r *http.Request) {
+	var change struct {
+		Kind string `json:"kind"`
+	}
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1024))
+	if err != nil || json.Unmarshal(body, &change) != nil || !isTrackKind(change.Kind) {
+		http.Error(w, "choose outdoor running, outdoor walking, or hiking", http.StatusBadRequest)
+		return
+	}
+	started := time.Now()
+	if err := a.store.setActivityKind(r.Context(), r.PathValue("id"), change.Kind); err != nil {
+		a.failed(w, err)
+		return
+	}
+	a.logger.InfoContext(r.Context(), "activity type saved", "kind", change.Kind, "elapsed", time.Since(started))
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func (a *adminService) bulkDelete(w http.ResponseWriter, r *http.Request) {

@@ -1,0 +1,70 @@
+package relay
+
+const (
+	minimumTrackDistanceKM = 2
+	maxTrackPaceSeconds    = 8 * 60
+	minOtherSeconds        = 3 * 60
+)
+
+type feedStatus int
+
+const (
+	feedIncluded feedStatus = iota
+	feedShortDistance
+	feedSlowPace
+	feedShortDuration
+	feedHidden
+	feedStatusCount
+)
+
+type feedCounts [feedStatusCount]int
+
+func (counts *feedCounts) include(status feedStatus) bool {
+	counts[status]++
+	return status == feedIncluded
+}
+
+type feedSnapshot struct {
+	body   []byte
+	counts feedCounts
+}
+
+func classifyForFeed(kind string, distanceKM, minutes float64, measured activityMeasurements) feedStatus {
+	// Earlier rows lack precise measurements for some activity types.
+	if measured.durationSeconds == 0 {
+		measured.durationSeconds = minutes * 60
+	}
+	if isTrackKind(kind) {
+		if measured.distanceKM == 0 {
+			measured.distanceKM = distanceKM
+		}
+		if measured.distanceKM < minimumTrackDistanceKM {
+			return feedShortDistance
+		}
+		if measured.durationSeconds >= maxTrackPaceSeconds*measured.distanceKM {
+			return feedSlowPace
+		}
+	} else if measured.durationSeconds <= minOtherSeconds {
+		return feedShortDuration
+	}
+	return feedIncluded
+}
+
+func (item activity) feedStatus() feedStatus {
+	return classifyForFeed(item.Kind, item.DistanceKM, item.DurationMinutes, item.measurements)
+}
+
+// Keep the established display rounding unless it would put a published
+// activity on the wrong side of a feed threshold.
+func feedMetrics(kind string, distanceKM, minutes float64, measured activityMeasurements) (float64, float64) {
+	if classifyForFeed(kind, distanceKM, minutes, activityMeasurements{}) == feedIncluded {
+		return distanceKM, minutes
+	}
+	if isTrackKind(kind) && measured.distanceKM > 0 {
+		distanceKM = measured.distanceKM
+	}
+	if measured.durationSeconds > 0 {
+		minutes = measured.durationSeconds / 60
+	}
+	return distanceKM, minutes
+}

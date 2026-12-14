@@ -19,8 +19,9 @@ type listedActivityPage struct {
 	Years []int    `json:"years"`
 	Zone  string   `json:"timeZone"`
 	Items []struct {
-		ID   string `json:"id"`
-		Kind string `json:"kind"`
+		ID     string `json:"id"`
+		Kind   string `json:"kind"`
+		Hidden bool   `json:"hidden"`
 	} `json:"items"`
 }
 

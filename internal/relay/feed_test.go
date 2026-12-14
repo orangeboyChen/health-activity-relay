@@ -1,0 +1,92 @@
+package relay
+
+import (
+	"bytes"
+	"encoding/json"
+	"log/slog"
+	"net/http"
+	"slices"
+	"strings"
+	"testing"
+)
+
+const feedBoundaryWorkouts = `{"workouts":[
+  {"id":"run-fast","name":"Running","start":"2026-04-01T00:00:00Z","duration":959,"distance":{"qty":2000,"units":"m"}},
+  {"id":"run-cutoff","name":"Running","start":"2026-04-01T00:00:00Z","duration":960,"distance":{"qty":2,"units":"km"}},
+  {"id":"run-short","name":"Running","start":"2026-04-01T00:00:00Z","duration":450,"distance":{"qty":1999.99,"units":"m"}},
+  {"id":"hike-fast","name":"Hiking","start":"2026-04-01T00:00:00Z","duration":900,"distance":{"qty":2,"units":"km"}},
+  {"id":"hike-slow","name":"Hiking","start":"2026-04-01T00:00:00Z","duration":1000,"distance":{"qty":2,"units":"km"}},
+  {"id":"walk-fast","name":"Walking","start":"2026-04-01T00:00:00Z","duration":900,"distance":{"qty":2,"units":"km"}},
+  {"id":"walk-short","name":"Walking","start":"2026-04-01T00:00:00Z","duration":300,"distance":{"qty":1,"units":"km"}},
+  {"id":"yoga-cutoff","name":"Yoga","start":"2026-04-01T00:00:00Z","duration":180},
+  {"id":"yoga-long","name":"Yoga","start":"2026-04-01T00:00:00Z","duration":181},
+  {"id":"indoor-long","name":"Indoor Running","start":"2026-04-01T00:00:00Z","duration":181,"distance":{"qty":0.5,"units":"km"}}
+]}`
+
+func assertFeedIDs(t *testing.T, h http.Handler, token string, want ...string) {
+	t.Helper()
+	response := request(h, "GET", "/activities.json", token, "", nil)
+	var feed activityFeed
+	if response.Code != 200 || json.Unmarshal(response.Body.Bytes(), &feed) != nil {
+		t.Fatalf("unexpected feed: %d %s", response.Code, response.Body)
+	}
+	got := make([]string, 0, len(feed.Activities))
+	for _, item := range feed.Activities {
+		got = append(got, item.ID)
+		if item.feedStatus() != feedIncluded {
+			t.Errorf("exported measurements do not meet the filter: %+v", item)
+		}
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("exported IDs %v, want %v", got, want)
+	}
+}
+
+func TestFilesystemFeedFiltersAndLogs(t *testing.T) {
+	config := testConfig(t)
+	var logBytes bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&logBytes, nil))
+	h, err := New(config, logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result := request(h, "POST", "/ingest", config.IngestToken, "application/json", strings.NewReader(feedBoundaryWorkouts)); result.Code != 204 {
+		t.Fatalf("ingest returned %d: %s", result.Code, result.Body)
+	}
+	want := []string{"hike-fast", "indoor-long", "run-fast", "walk-fast", "yoga-long"}
+	assertFeedIDs(t, h, config.ReadToken, want...)
+	logs := logBytes.String()
+	for _, field := range []string{`"published":5`, `"distance_filtered":2`, `"pace_filtered":2`, `"duration_filtered":1`, `"msg":"workout upload processed"`} {
+		if !strings.Contains(logs, field) {
+			t.Errorf("missing summary field %s in %s", field, logs)
+		}
+	}
+	if strings.Contains(logs, "run-fast") || strings.Contains(logs, config.IngestToken) || strings.Contains(logs, config.ReadToken) {
+		t.Fatal("successful request logs exposed an activity or token")
+	}
+	recovered, err := New(config, logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertFeedIDs(t, recovered, config.ReadToken, want...)
+}
+
+func TestRevisedWorkoutCanEnterAndLeaveFeed(t *testing.T) {
+	config := testConfig(t)
+	h := testHandler(t, config)
+	for _, change := range []struct {
+		seconds string
+		want    []string
+	}{
+		{seconds: "960"},
+		{seconds: "959", want: []string{"revised"}},
+		{seconds: "961"},
+	} {
+		body := `{"workouts":[{"id":"revised","name":"Running","start":"2026-04-01T00:00:00Z","duration":` +
+			change.seconds + `,"distance":{"qty":2,"units":"km"}}]}`
+		if result := request(h, "POST", "/ingest", config.IngestToken, "application/json", strings.NewReader(body)); result.Code != 204 {
+			t.Fatalf("ingest returned %d: %s", result.Code, result.Body)
+		}
+		assertFeedIDs(t, h, config.ReadToken, change.want...)
+	}
+}

@@ -279,6 +279,7 @@ func TestManagedActivityLifecycle(t *testing.T) {
 	}
 	tcxID := listing.Items[0].Sources[1].File
 	check(do("GET", "/admin/api/files/"+tcxID, "", nil, "", "", session), 200, "TrainingCenterDatabase")
+	assertFeedIDs(t, h, config.ReadToken, "smoke-run-001")
 
 	check(do("DELETE", "/admin/api/activities/smoke-run-001", "", nil, "", adminOrigin, session), 204, "")
 	check(request(h, "POST", "/ingest", config.IngestToken, "application/json", bytes.NewReader(append([]byte(" "), readFixture(t)...))), 204, "")
@@ -368,8 +369,8 @@ func TestManagedArchiveFailureAndClosedDatabase(t *testing.T) {
 		t.Fatal("unarchived upload was acknowledged")
 	}
 	data, err := s.loadFeed(ctx)
-	if err != nil || bytes.Contains(data, []byte("smoke-run-001")) {
-		t.Fatalf("unarchived activity was published: %s, %v", data, err)
+	if err != nil || bytes.Contains(data.body, []byte("smoke-run-001")) {
+		t.Fatalf("unarchived activity was published: %s, %v", data.body, err)
 	}
 	if err = db.Create(&relayOriginalRow{ID: "broken", Key: "dummy", Name: "original.tcx", Type: "tcx"}).Error; err != nil {
 		t.Fatal(err)

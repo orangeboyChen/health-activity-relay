@@ -47,3 +47,10 @@ label { display: inline-flex; align-items: center; flex-wrap: wrap; gap: .45rem;
 #page-range { margin: 0; font-variant-numeric: tabular-nums; }
 
 .filter-control { display: flex; align-items: center; gap: .35rem; }
+
+.bulk-actions, .activity-title { display: flex; gap: .65rem; align-items: center; flex-wrap: wrap; }
+.bulk-actions { margin-block: .75rem; }
+.activity-title { gap: .45rem; }
+.activity-actions { align-items: center; }
+.activity-title input, .bulk-actions input { min-height: auto; padding: 0; accent-color: var(--green); }
+.danger { color: var(--rust); }

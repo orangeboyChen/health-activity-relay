@@ -27,7 +27,7 @@ func parseActivityList(values url.Values, zone *time.Location) (activityList, er
 	switch f.status {
 	case "", "active":
 		f.status = "active"
-	case "deleted", "all":
+	case "deleted", "hidden", "all":
 	default:
 		return f, fmt.Errorf("invalid activity status")
 	}
@@ -79,8 +79,14 @@ func (s postgresStore) list(ctx context.Context, f activityList) ([]byte, error)
 	}
 	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		scope := tx.Model(&relayActivityRow{})
-		if f.status != "all" {
-			scope = scope.Where(clause.Eq{Column: "deleted", Value: f.status == "deleted"})
+		switch f.status {
+		case "active", "hidden":
+			scope = scope.Where(
+				clause.Eq{Column: "deleted", Value: false},
+				clause.Eq{Column: "hidden", Value: f.status == "hidden"},
+			)
+		case "deleted":
+			scope = scope.Where(clause.Eq{Column: "deleted", Value: true})
 		}
 		scope = scope.Session(&gorm.Session{})
 		if err := scope.Distinct("kind").Order(clause.OrderByColumn{Column: clause.Column{Name: "kind"}}).
@@ -114,7 +120,7 @@ func (s postgresStore) list(ctx context.Context, f activityList) ([]byte, error)
 		}
 
 		var rows []relayActivityRow
-		if err := matched.Select("id", "data", "deleted").Clauses(activityOrder()).
+		if err := matched.Select("id", "data", "deleted", "hidden").Clauses(activityOrder()).
 			Limit(f.limit).Offset((page.Page - 1) * f.limit).Find(&rows).Error; err != nil {
 			return err
 		}
@@ -179,6 +185,7 @@ func activityPageItems(tx *gorm.DB, rows []relayActivityRow) ([]map[string]json.
 		}
 		delete(item, "route")
 		item["deleted"] = json.RawMessage(strconv.FormatBool(row.Deleted))
+		item["hidden"] = json.RawMessage(strconv.FormatBool(row.Hidden))
 		item["sources"], _ = json.Marshal(append([]activitySource{}, sources[row.ID]...))
 		items[i] = item
 	}

@@ -29,16 +29,16 @@ func TestNormalizeActivity(t *testing.T) {
 	   "distance":{"qty":15,"units":"km"},"temperature":{"qty":10,"units":"other"},"aqi":49}
 	]}`
 	activities, err := parseWorkouts([]byte(raw))
-	if err != nil || len(activities) != 5 {
+	if err != nil || len(activities) != 6 {
 		t.Fatalf("wrong normalized activity count: %d %v", len(activities), err)
 	}
-	run := activities[0]
+	run := activities[1]
 	if run.Kind != "run" || run.DistanceKM != 5.1499 || *run.Temperature != 20 || *run.Humidity != 63 ||
 		*run.AscentMeters != 30 || *run.AirQualityIndex != 47 || run.Place != "Synthetic Park" ||
 		run.City.Name != "Example City" || len(run.Route) != 1 || run.Route[0] != (point{11, 21}) {
 		t.Fatalf("wrong running metadata: %+v", run)
 	}
-	treadmill, walk, outdoor, yoga := activities[1], activities[2], activities[3], activities[4]
+	treadmill, walk, outdoor, yoga := activities[2], activities[3], activities[4], activities[5]
 	if treadmill.Kind != "treadmill" || treadmill.DistanceKM != 1 || len(treadmill.Route) != 0 ||
 		walk.Kind != "indoor_walk" || *walk.AirQualityIndex != 90 || *walk.Temperature != 7 ||
 		outdoor.City.Name != "Sample City" || outdoor.City.Longitude != 4 ||
@@ -56,7 +56,7 @@ func TestRunningEfforts(t *testing.T) {
 	if err := json.Unmarshal([]byte(record), &input); err != nil {
 		t.Fatal(err)
 	}
-	result, ok := input.withMinimumDistance(2)
+	result, ok := input.normalize()
 	if !ok || result.BestEfforts["5k"] != 1320 || result.BestEfforts["10k"] != 2820 ||
 		len(result.BestEfforts) != 2 {
 		t.Fatalf("wrong best efforts: %v", result.BestEfforts)

@@ -40,8 +40,13 @@
           <div class="filters">
             <div class="filter-control"><label for="kind-filter">Type</label><select id="kind-filter"><option value="">All types</option></select></div>
             <div class="filter-control"><label for="year-filter">Year</label><select id="year-filter"><option value="">All years</option></select></div>
-            <div class="filter-control"><label for="filter">Status</label><select id="filter"><option value="active">Active</option><option value="deleted">Deleted</option><option value="all">All</option></select></div>
+            <div class="filter-control"><label for="filter">Status</label><select id="filter"><option value="active">Active</option><option value="hidden">Hidden</option><option value="deleted">Deleted</option><option value="all">All</option></select></div>
           </div>
+        </div>
+        <div id="bulk-actions" class="bulk-actions" hidden>
+          <label><input id="select-page" type="checkbox"> Select this page</label>
+          <span id="selection-count" aria-live="polite"></span>
+          <button id="delete-selected" class="danger" disabled>Delete selected</button>
         </div>
         <p id="empty" hidden></p>
         <div id="activities"></div>

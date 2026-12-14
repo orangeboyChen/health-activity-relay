@@ -24,6 +24,7 @@ import (
 
 var errNotFound = errors.New("activity or original file not found")
 var errMergeConflict = errors.New("merge target is no longer a matching activity")
+var errDeletedActivity = errors.New("restore the activity before changing its visibility")
 
 type objectArchive interface {
 	put(context.Context, string, []byte) error
@@ -73,7 +74,7 @@ func (s postgresStore) storeOriginal(ctx context.Context, file original) (relayO
 }
 
 func (s postgresStore) ingestBody(ctx context.Context, body []byte) error {
-	activities, err := parseWorkoutRange(body, 0)
+	activities, err := parseWorkouts(body)
 	if err != nil {
 		return errInvalidWorkout
 	}
@@ -94,27 +95,79 @@ func activityOrder() clause.OrderBy {
 	}}
 }
 
-func (s postgresStore) loadFeed(ctx context.Context) ([]byte, error) {
+func (row relayActivityRow) measurements() activityMeasurements {
+	return activityMeasurements{distanceKM: row.MeasuredDistanceKM, durationSeconds: row.MeasuredDurationSeconds}
+}
+
+func (row relayActivityRow) feedStatus() feedStatus {
+	if row.Hidden {
+		return feedHidden
+	}
+	return classifyForFeed(row.Kind, row.Distance, row.Minutes, row.measurements())
+}
+
+func (s postgresStore) loadFeed(ctx context.Context) (feedSnapshot, error) {
+	var snapshot feedSnapshot
 	var state relayStateRow
-	var rows []relayActivityRow
+	items := []json.RawMessage{}
 	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		if err := tx.Take(&state, relayStateID).Error; err != nil {
 			return err
 		}
-		return tx.Select("data").Where(clause.Eq{Column: "deleted", Value: false}).
-			Clauses(activityOrder()).Find(&rows).Error
+		var rows []relayActivityRow
+		if err := tx.Select("id", "kind", "distance", "minutes", "run_distance", "run_seconds", "hidden").
+			Where(clause.Eq{Column: "deleted", Value: false}).Clauses(activityOrder()).Find(&rows).Error; err != nil {
+			return err
+		}
+		ids := make([]string, 0, len(rows))
+		adjusted := make(map[string][2]float64)
+		for _, row := range rows {
+			if snapshot.counts.include(row.feedStatus()) {
+				ids = append(ids, row.ID)
+				distance, minutes := feedMetrics(row.Kind, row.Distance, row.Minutes, row.measurements())
+				if distance != row.Distance || minutes != row.Minutes {
+					adjusted[row.ID] = [2]float64{distance, minutes}
+				}
+			}
+		}
+		// Read GPS payloads only for the eligible rows. The same snapshot keeps
+		// the selected IDs, ordered output and update timestamp consistent.
+		for batch := range slices.Chunk(ids, 1000) {
+			var published []relayActivityRow
+			if err := tx.Select("id", "data").Where(map[string]any{"id": batch}).
+				Clauses(activityOrder()).Find(&published).Error; err != nil {
+				return err
+			}
+			for _, row := range published {
+				data := json.RawMessage(row.Data)
+				if metrics, ok := adjusted[row.ID]; ok {
+					var item map[string]json.RawMessage
+					if err := json.Unmarshal(data, &item); err != nil {
+						return err
+					}
+					if item == nil {
+						return errors.New("invalid stored activity")
+					}
+					item["distanceKm"], _ = json.Marshal(metrics[0])
+					item["durationMinutes"], _ = json.Marshal(metrics[1])
+					var err error
+					if data, err = json.Marshal(item); err != nil {
+						return err
+					}
+				}
+				items = append(items, data)
+			}
+		}
+		return nil
 	}, &sql.TxOptions{ReadOnly: true, Isolation: sql.LevelRepeatableRead})
 	if err != nil {
-		return nil, err
+		return feedSnapshot{}, err
 	}
-	items := make([]json.RawMessage, len(rows))
-	for i, row := range rows {
-		items[i] = row.Data
-	}
-	return json.Marshal(struct {
+	snapshot.body, err = json.Marshal(struct {
 		UpdatedAt  *time.Time        `json:"updatedAt"`
 		Activities []json.RawMessage `json:"activities"`
 	}{state.UpdatedAt, items})
+	return snapshot, err
 }
 
 func (s postgresStore) importFiles(ctx context.Context, source string, files []importFile, merges map[string]string) error {
@@ -202,15 +255,14 @@ func applyImport(tx *gorm.DB, source, object string, entry incoming, target stri
 func upsertActivity(tx *gorm.DB, item activity) (bool, error) {
 	var existing relayActivityRow
 	current := map[string]activity{}
-	err := tx.Select("data", "run_distance", "run_seconds", "deleted").
+	err := tx.Select("data", "run_distance", "run_seconds", "deleted", "hidden").
 		Take(&existing, clause.Eq{Column: "id", Value: item.ID}).Error
 	if err == nil {
 		var before activity
 		if err := json.Unmarshal(existing.Data, &before); err != nil {
 			return false, err
 		}
-		before.runSource.distanceKM = existing.RunDistance
-		before.runSource.durationSeconds = existing.RunSeconds
+		before.measurements = existing.measurements()
 		current[item.ID] = before
 	} else if !errors.Is(err, gorm.ErrRecordNotFound) {
 		return false, err
@@ -226,13 +278,14 @@ func upsertActivity(tx *gorm.DB, item activity) (bool, error) {
 	}
 	row := relayActivityRow{
 		ID: item.ID, Data: data, Started: item.Date, Kind: item.Kind, Distance: item.DistanceKM,
-		Minutes: item.DurationMinutes, RunDistance: item.runSource.distanceKM, RunSeconds: item.runSource.durationSeconds,
+		Minutes: item.DurationMinutes, MeasuredDistanceKM: item.measurements.distanceKM,
+		MeasuredDurationSeconds: item.measurements.durationSeconds,
 	}
 	err = tx.Clauses(clause.OnConflict{
 		Columns:   []clause.Column{{Name: "id"}},
 		DoUpdates: clause.AssignmentColumns([]string{"data", "started", "kind", "distance", "minutes", "run_distance", "run_seconds"}),
 	}).Create(&row).Error
-	return changed && !existing.Deleted, err
+	return changed && !existing.Deleted && !existing.Hidden, err
 }
 
 type candidate struct {
@@ -303,19 +356,54 @@ func mergeCandidates(db *gorm.DB, item activity) *gorm.DB {
 	)
 }
 
-func (s postgresStore) setDeleted(ctx context.Context, id string, deleted bool) error {
-	return s.write(ctx, func(tx *gorm.DB) (bool, error) {
-		var row relayActivityRow
-		err := tx.Select("deleted").Take(&row, clause.Eq{Column: "id", Value: id}).Error
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return false, errNotFound
-		}
-		if err != nil || row.Deleted == deleted {
+type activityFlag string
+
+const (
+	deletedFlag activityFlag = "deleted"
+	hiddenFlag  activityFlag = "hidden"
+)
+
+func (s postgresStore) setActivityFlag(ctx context.Context, ids []string, flag activityFlag, value bool) (int, error) {
+	changed := 0
+	err := s.write(ctx, func(tx *gorm.DB) (bool, error) {
+		var rows []relayActivityRow
+		err := tx.Select("id", "kind", "distance", "minutes", "run_distance", "run_seconds", "deleted", "hidden").
+			Where(map[string]any{"id": ids}).Find(&rows).Error
+		if err != nil {
 			return false, err
 		}
-		err = tx.Model(&relayActivityRow{ID: id}).Update("deleted", deleted).Error
-		return err == nil, err
+		if len(rows) != len(ids) {
+			return false, errNotFound
+		}
+		updates := make([]string, 0, len(rows))
+		feedChanged := false
+		for _, row := range rows {
+			wasPublished := !row.Deleted && row.feedStatus() == feedIncluded
+			before := row.Deleted
+			if flag == hiddenFlag {
+				if row.Deleted {
+					return false, errDeletedActivity
+				}
+				before = row.Hidden
+				row.Hidden = value
+			} else {
+				row.Deleted = value
+			}
+			if before == value {
+				continue
+			}
+			updates = append(updates, row.ID)
+			isPublished := !row.Deleted && row.feedStatus() == feedIncluded
+			feedChanged = feedChanged || wasPublished != isPublished
+		}
+		if len(updates) == 0 {
+			return false, nil
+		}
+		result := tx.Model(&relayActivityRow{}).Where(map[string]any{"id": updates}).Update(string(flag), value)
+		changed = int(result.RowsAffected)
+		return feedChanged, result.Error
 	})
+	return changed, err
 }
 
 func (s postgresStore) download(ctx context.Context, id string) (relayOriginalRow, io.ReadCloser, error) {

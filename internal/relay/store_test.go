@@ -25,7 +25,7 @@ func TestDirectorySyncFailureKeepsSnapshotAndAllowsRetry(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	initial := *s.snapshot.Load()
+	initial := s.snapshot.Load().body
 	first := readFixture(t)
 	second := []byte(`{"workouts":[{"id":"later","name":"Yoga","start":"2026-04-01T00:00:00Z","duration":1800}]}`)
 
@@ -42,7 +42,7 @@ func TestDirectorySyncFailureKeepsSnapshotAndAllowsRetry(t *testing.T) {
 		if err := saveBody(s, body); !errors.Is(err, syncFailure) {
 			t.Fatalf("expected a directory sync failure, got %v", err)
 		}
-		if actual := *s.snapshot.Load(); !bytes.Equal(actual, initial) || len(s.records) != 0 {
+		if actual := s.snapshot.Load().body; !bytes.Equal(actual, initial) || len(s.records) != 0 {
 			t.Fatalf("applied an unacknowledged upload: %s", actual)
 		}
 		entries, err := os.ReadDir(s.directory)
@@ -56,7 +56,7 @@ func TestDirectorySyncFailureKeepsSnapshotAndAllowsRetry(t *testing.T) {
 		t.Fatal(err)
 	}
 	entries, err := os.ReadDir(s.directory)
-	if err != nil || len(entries) != 1 || bytes.Equal(*s.snapshot.Load(), initial) {
+	if err != nil || len(entries) != 1 || bytes.Equal(s.snapshot.Load().body, initial) {
 		t.Fatalf("the retry should publish the pending entry once: %v (%v)", entries, err)
 	}
 	if err := saveBody(s, second); err != nil {
@@ -66,11 +66,11 @@ func TestDirectorySyncFailureKeepsSnapshotAndAllowsRetry(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want, actual := *s.snapshot.Load(), *recovered.snapshot.Load(); !bytes.Equal(want, actual) {
+	if want, actual := s.snapshot.Load().body, recovered.snapshot.Load().body; !bytes.Equal(want, actual) {
 		t.Fatalf("replay did not preserve the committed activity order: %s, want %s", actual, want)
 	}
 	var feed activityFeed
-	if err := json.Unmarshal(*recovered.snapshot.Load(), &feed); err != nil || len(feed.Activities) != 2 {
+	if err := json.Unmarshal(recovered.snapshot.Load().body, &feed); err != nil || len(feed.Activities) != 2 {
 		t.Fatalf("expected two durable activities after recovery: %+v (%v)", feed, err)
 	}
 }
@@ -89,7 +89,7 @@ func TestReclassifiedIndoorWorkoutDropsOutdoorRoute(t *testing.T) {
 		t.Fatal(err)
 	}
 	var feed activityFeed
-	if err := json.Unmarshal(*s.snapshot.Load(), &feed); err != nil {
+	if err := json.Unmarshal(s.snapshot.Load().body, &feed); err != nil {
 		t.Fatal(err)
 	}
 	if len(feed.Activities) != 1 || feed.Activities[0].Kind != "treadmill" ||
@@ -108,7 +108,7 @@ func TestReplayKeepsSnapshotForBatchWithNoNetChanges(t *testing.T) {
 	if err := saveBody(s, initial); err != nil {
 		t.Fatal(err)
 	}
-	before := *s.snapshot.Load()
+	before := s.snapshot.Load().body
 
 	batch := []byte(`{"workouts":[
 	  {"id":"unchanged","name":"Yoga","start":"2026-04-01T00:00:00Z","duration":3600},
@@ -117,14 +117,14 @@ func TestReplayKeepsSnapshotForBatchWithNoNetChanges(t *testing.T) {
 	if err := saveBody(s, batch); err != nil {
 		t.Fatal(err)
 	}
-	if after := *s.snapshot.Load(); !bytes.Equal(before, after) {
+	if after := s.snapshot.Load().body; !bytes.Equal(before, after) {
 		t.Fatalf("a batch with no net changes altered the snapshot: %s", after)
 	}
 	recovered, err := openStore(dataDir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if after := *recovered.snapshot.Load(); !bytes.Equal(before, after) {
+	if after := recovered.snapshot.Load().body; !bytes.Equal(before, after) {
 		t.Fatalf("replaying a batch with no net changes altered the snapshot: %s", after)
 	}
 }
@@ -146,7 +146,7 @@ func TestSparseRunningExportPreservesBestEfforts(t *testing.T) {
 	assertEffort := func(want int) {
 		t.Helper()
 		var feed activityFeed
-		if err := json.Unmarshal(*s.snapshot.Load(), &feed); err != nil {
+		if err := json.Unmarshal(s.snapshot.Load().body, &feed); err != nil {
 			t.Fatal(err)
 		}
 		if len(feed.Activities) != 1 {
@@ -181,14 +181,14 @@ func TestSparseRunningExportPreservesBestEfforts(t *testing.T) {
 	if err := saveBody(s, run(1502, 0)); err != nil {
 		t.Fatal(err)
 	}
-	if s.snapshot.Load() != before || s.records["running"].runSource.durationSeconds != 1502 {
+	if s.snapshot.Load() != before || s.records["running"].measurements.durationSeconds != 1502 {
 		t.Fatal("an internal measurement change should be recorded without replacing the feed")
 	}
 	recovered, err := openStore(dataDir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !bytes.Equal(*before, *recovered.snapshot.Load()) || recovered.records["running"].runSource.durationSeconds != 1502 {
+	if !bytes.Equal(before.body, recovered.snapshot.Load().body) || recovered.records["running"].measurements.durationSeconds != 1502 {
 		t.Fatal("replay should restore the internal change without changing the feed")
 	}
 }

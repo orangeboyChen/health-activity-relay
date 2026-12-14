@@ -54,7 +54,7 @@ func TestPostgresMigratesPopulatedTablesAndIndexes(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, row := range []any{
-		&relayActivityRow{ID: "run", Data: []byte(`{"id":"run"}`), Started: stamp, Kind: "run", Distance: 5, Minutes: 28, RunDistance: 5, RunSeconds: 1680, Deleted: true},
+		&relayActivityRow{ID: "run", Data: []byte(`{"id":"run"}`), Started: stamp, Kind: "run", Distance: 5, Minutes: 28, MeasuredDistanceKM: 5, MeasuredDurationSeconds: 1680, Deleted: true},
 		&relayOriginalRow{ID: "file", Key: "archive.tcx.gz", Name: "Original.tcx", Type: "tcx"},
 		&relaySourceRow{Source: "tcx", SourceID: "source", ActivityID: "run", OriginalID: "file"},
 		&relayPasskeyRow{ID: []byte{0xab, 0xcd}, Credential: []byte(`{"counter":7}`)},

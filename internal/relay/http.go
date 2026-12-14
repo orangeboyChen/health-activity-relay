@@ -10,6 +10,7 @@ import (
 	"mime"
 	"net/http"
 	"strings"
+	"time"
 )
 
 // Config describes the HTTP receiver and its persistent upload directory.
@@ -47,7 +48,7 @@ func validateConfig(config Config) error {
 
 type feedRepository interface {
 	ingestBody(context.Context, []byte) error
-	loadFeed(context.Context) ([]byte, error)
+	loadFeed(context.Context) (feedSnapshot, error)
 }
 
 func relayMux(config Config, logger *slog.Logger, source feedRepository) *http.ServeMux {
@@ -88,6 +89,7 @@ type receiver struct {
 }
 
 func (r receiver) ingest(w http.ResponseWriter, request *http.Request) {
+	started := time.Now()
 	mediaType, _, err := mime.ParseMediaType(request.Header.Get("Content-Type"))
 	if err != nil || mediaType != "application/json" {
 		http.Error(w, "expected application/json", http.StatusUnsupportedMediaType)
@@ -112,10 +114,12 @@ func (r receiver) ingest(w http.ResponseWriter, request *http.Request) {
 		http.Error(w, "could not save upload", http.StatusServiceUnavailable)
 		return
 	}
+	r.logger.InfoContext(request.Context(), "workout upload processed", "bytes", len(body), "elapsed", time.Since(started))
 	w.WriteHeader(http.StatusNoContent)
 }
 
 func (r receiver) activities(w http.ResponseWriter, request *http.Request) {
+	started := time.Now()
 	current, err := r.store.loadFeed(request.Context())
 	if err != nil {
 		r.logger.Error("could not load activities", "error", err)
@@ -123,5 +127,12 @@ func (r receiver) activities(w http.ResponseWriter, request *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
-	_, _ = w.Write(current)
+	if _, err := w.Write(current.body); err != nil {
+		r.logger.WarnContext(request.Context(), "could not send activity export", "error", err)
+		return
+	}
+	r.logger.InfoContext(request.Context(), "activity feed served",
+		"published", current.counts[feedIncluded], "distance_filtered", current.counts[feedShortDistance],
+		"pace_filtered", current.counts[feedSlowPace], "duration_filtered", current.counts[feedShortDuration],
+		"hidden", current.counts[feedHidden], "elapsed", time.Since(started))
 }

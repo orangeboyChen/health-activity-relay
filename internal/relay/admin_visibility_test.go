@@ -40,10 +40,10 @@ func TestManagedFeedVisibilityAndBulkDelete(t *testing.T) {
 		}
 		return page
 	}
-	if page := list("kind=run&year=2026"); page.Total != 4 {
+	if page := list("kind=run&year=2026"); page.Total != 5 {
 		t.Fatalf("export filtering removed stored runs: %+v", page)
 	}
-	all := []string{"hike-fast", "indoor-long", "run-fast", "walk-fast", "yoga-long", "smoke-run-001"}
+	all := []string{"hike-fast", "hike-slow", "indoor-long", "run-fast", "walk-slow", "yoga-cutoff", "yoga-long", "smoke-run-001"}
 	assertFeedIDs(t, h, config.ReadToken, all...)
 
 	send("POST", "/hike-fast/hide", "", 204)
@@ -52,18 +52,19 @@ func TestManagedFeedVisibilityAndBulkDelete(t *testing.T) {
 	if page.Total != 1 || len(page.Items) != 1 || page.Items[0].ID != "hike-fast" || !page.Items[0].Hidden {
 		t.Fatalf("hidden activity missing from filtered list: %+v", page)
 	}
-	if page := list("status=active&kind=hike"); page.Total != 1 || page.Items[0].ID != "hike-slow" {
+	if page := list("status=active&kind=hike"); page.Total != 2 || len(page.Items) != 2 ||
+		page.Items[0].ID != "hike-cutoff" || page.Items[1].ID != "hike-slow" {
 		t.Fatalf("hidden activity remained active: %+v", page)
 	}
 	assertFeedIDs(t, h, config.ReadToken, all[1:]...)
 
 	// Reject an invalid batch before changing any of its known rows.
-	send("POST", "/bulk-delete", `{"ids":["walk-fast","unknown"]}`, 404)
+	send("POST", "/bulk-delete", `{"ids":["walk-slow","unknown"]}`, 404)
 	send("POST", "/bulk-delete", `{"ids":[]}`, 400)
 	send("POST", "/bulk-delete", `{"ids":[""]}`, 400)
 	assertFeedIDs(t, h, config.ReadToken, all[1:]...)
 
-	send("POST", "/bulk-delete", `{"ids":["walk-fast","hike-fast","walk-fast"]}`, 204)
+	send("POST", "/bulk-delete", `{"ids":["walk-slow","hike-fast","walk-slow"]}`, 204)
 	page = list("status=deleted&year=2026")
 	if page.Total != 2 {
 		t.Fatalf("expected two deleted activities: %+v", page)
@@ -71,13 +72,13 @@ func TestManagedFeedVisibilityAndBulkDelete(t *testing.T) {
 	if page := list("status=hidden"); page.Total != 0 {
 		t.Fatalf("deleted activity remained in the hidden tab: %+v", page)
 	}
-	assertFeedIDs(t, h, config.ReadToken, "indoor-long", "run-fast", "yoga-long", "smoke-run-001")
+	assertFeedIDs(t, h, config.ReadToken, "hike-slow", "indoor-long", "run-fast", "yoga-cutoff", "yoga-long", "smoke-run-001")
 
 	send("POST", "/hike-fast/show", "", 409)
 	send("POST", "/hike-fast/restore", "", 204)
-	assertFeedIDs(t, h, config.ReadToken, "indoor-long", "run-fast", "yoga-long", "smoke-run-001")
+	assertFeedIDs(t, h, config.ReadToken, "hike-slow", "indoor-long", "run-fast", "yoga-cutoff", "yoga-long", "smoke-run-001")
 	send("POST", "/hike-fast/show", "", 204)
-	send("POST", "/walk-fast/restore", "", 204)
+	send("POST", "/walk-slow/restore", "", 204)
 	assertFeedIDs(t, h, config.ReadToken, all...)
 }
 

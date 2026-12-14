@@ -81,7 +81,7 @@ The app's background execution depends on iOS. A successful upload is available 
 
 The feed contains activity IDs, sport kinds, start times in UTC, distances in kilometers, durations in minutes, and GPS points in `[longitude, latitude]` order. Optional fields include ascent, weather, city, and running best efforts when the export contains sufficient data. Place names are carried through when provided in the export. The feed follows the existing [blog activity schema](https://github.com/orangeboyChen/blog).
 
-Outdoor running, hiking, and walking appear in the feed when the distance is at least 2 km and average pace is strictly faster than 8:00/km. All other activity kinds appear when the duration is over 3 minutes. The thresholds use source measurements when available, with a fallback to the stored distance and duration for older records. These rules apply to the feed. Managed mode still lists supported activities that fall below the thresholds.
+Outdoor runs appear in the feed when the distance is greater than 2 km and the average pace is faster than 8:00/km. Outdoor walks and hikes appear when the distance is greater than 2 km, regardless of pace. All other activity kinds appear when the duration is at least 1 minute. The thresholds use source measurements when available, with a fallback to the stored distance and duration for older records. These rules apply to the feed. Managed mode still lists supported activities that fall below the thresholds.
 
 Server logs report upload and export timings, the counts published or filtered by each rule, and administrative state changes. Logs omit activity titles, coordinates, and API tokens.
 

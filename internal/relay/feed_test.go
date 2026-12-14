@@ -11,16 +11,20 @@ import (
 )
 
 const feedBoundaryWorkouts = `{"workouts":[
-  {"id":"run-fast","name":"Running","start":"2026-04-01T00:00:00Z","duration":959,"distance":{"qty":2000,"units":"m"}},
-  {"id":"run-cutoff","name":"Running","start":"2026-04-01T00:00:00Z","duration":960,"distance":{"qty":2,"units":"km"}},
+  {"id":"run-fast","name":"Running","start":"2026-04-01T00:00:00Z","duration":959,"distance":{"qty":2000.01,"units":"m"}},
+  {"id":"run-pace-cutoff","name":"Running","start":"2026-04-01T00:00:00Z","duration":1020,"distance":{"qty":2.125,"units":"km"}},
+  {"id":"run-distance-cutoff","name":"Running","start":"2026-04-01T00:00:00Z","duration":450,"distance":{"qty":2,"units":"km"}},
   {"id":"run-short","name":"Running","start":"2026-04-01T00:00:00Z","duration":450,"distance":{"qty":1999.99,"units":"m"}},
-  {"id":"hike-fast","name":"Hiking","start":"2026-04-01T00:00:00Z","duration":900,"distance":{"qty":2,"units":"km"}},
-  {"id":"hike-slow","name":"Hiking","start":"2026-04-01T00:00:00Z","duration":1000,"distance":{"qty":2,"units":"km"}},
-  {"id":"walk-fast","name":"Walking","start":"2026-04-01T00:00:00Z","duration":900,"distance":{"qty":2,"units":"km"}},
+  {"id":"hike-fast","name":"Hiking","start":"2026-04-01T00:00:00Z","duration":900,"distance":{"qty":2.1,"units":"km"}},
+  {"id":"hike-slow","name":"Hiking","start":"2026-04-01T00:00:00Z","duration":1200,"distance":{"qty":2.1,"units":"km"}},
+  {"id":"hike-cutoff","name":"Hiking","start":"2026-04-01T00:00:00Z","duration":900,"distance":{"qty":2,"units":"km"}},
+  {"id":"walk-slow","name":"Walking","start":"2026-04-01T00:00:00Z","duration":1500,"distance":{"qty":2000.01,"units":"m"}},
+  {"id":"walk-cutoff","name":"Walking","start":"2026-04-01T00:00:00Z","duration":900,"distance":{"qty":2,"units":"km"}},
   {"id":"walk-short","name":"Walking","start":"2026-04-01T00:00:00Z","duration":300,"distance":{"qty":1,"units":"km"}},
-  {"id":"yoga-cutoff","name":"Yoga","start":"2026-04-01T00:00:00Z","duration":180},
-  {"id":"yoga-long","name":"Yoga","start":"2026-04-01T00:00:00Z","duration":181},
-  {"id":"indoor-long","name":"Indoor Running","start":"2026-04-01T00:00:00Z","duration":181,"distance":{"qty":0.5,"units":"km"}}
+  {"id":"yoga-short","name":"Yoga","start":"2026-04-01T00:00:00Z","duration":59},
+  {"id":"yoga-cutoff","name":"Yoga","start":"2026-04-01T00:00:00Z","duration":60},
+  {"id":"yoga-long","name":"Yoga","start":"2026-04-01T00:00:00Z","duration":61},
+  {"id":"indoor-long","name":"Indoor Running","start":"2026-04-01T00:00:00Z","duration":61,"distance":{"qty":0.5,"units":"km"}}
 ]}`
 
 func assertFeedIDs(t *testing.T, h http.Handler, token string, want ...string) {
@@ -53,10 +57,10 @@ func TestFilesystemFeedFiltersAndLogs(t *testing.T) {
 	if result := request(h, "POST", "/ingest", config.IngestToken, "application/json", strings.NewReader(feedBoundaryWorkouts)); result.Code != 204 {
 		t.Fatalf("ingest returned %d: %s", result.Code, result.Body)
 	}
-	want := []string{"hike-fast", "indoor-long", "run-fast", "walk-fast", "yoga-long"}
+	want := []string{"hike-fast", "hike-slow", "indoor-long", "run-fast", "walk-slow", "yoga-cutoff", "yoga-long"}
 	assertFeedIDs(t, h, config.ReadToken, want...)
 	logs := logBytes.String()
-	for _, field := range []string{`"published":5`, `"distance_filtered":2`, `"pace_filtered":2`, `"duration_filtered":1`, `"msg":"workout upload processed"`} {
+	for _, field := range []string{`"published":7`, `"distance_filtered":5`, `"pace_filtered":1`, `"duration_filtered":1`, `"msg":"workout upload processed"`} {
 		if !strings.Contains(logs, field) {
 			t.Errorf("missing summary field %s in %s", field, logs)
 		}
@@ -78,12 +82,12 @@ func TestRevisedWorkoutCanEnterAndLeaveFeed(t *testing.T) {
 		seconds string
 		want    []string
 	}{
-		{seconds: "960"},
-		{seconds: "959", want: []string{"revised"}},
-		{seconds: "961"},
+		{seconds: "1020"},
+		{seconds: "1019", want: []string{"revised"}},
+		{seconds: "1021"},
 	} {
 		body := `{"workouts":[{"id":"revised","name":"Running","start":"2026-04-01T00:00:00Z","duration":` +
-			change.seconds + `,"distance":{"qty":2,"units":"km"}}]}`
+			change.seconds + `,"distance":{"qty":2.125,"units":"km"}}]}`
 		if result := request(h, "POST", "/ingest", config.IngestToken, "application/json", strings.NewReader(body)); result.Code != 204 {
 			t.Fatalf("ingest returned %d: %s", result.Code, result.Body)
 		}

@@ -37,7 +37,7 @@ type store struct {
 
 type pendingUpload struct {
 	digest   [sha256.Size]byte
-	records  map[string]activity
+	updates  map[string]activity
 	snapshot []byte
 }
 
@@ -104,11 +104,11 @@ func (s *store) replay(name string) (*time.Time, error) {
 	if err != nil {
 		return nil, err
 	}
-	next, changed := merge(s.records, items)
-	s.records = next
+	updates := changedActivities(s.records, items)
+	maps.Copy(s.records, updates)
 	s.seen[digest] = struct{}{}
 	s.sequence = sequence
-	if !changed {
+	if len(updates) == 0 {
 		return nil, nil
 	}
 	timestamp := time.UnixMilli(millis).UTC()
@@ -130,9 +130,11 @@ func (s *store) save(body []byte, items []activity) error {
 	}
 
 	timestamp := time.Now().UTC().Truncate(time.Millisecond)
-	next, changed := merge(s.records, items)
+	updates := changedActivities(s.records, items)
 	var snapshot []byte
-	if changed {
+	if len(updates) != 0 {
+		next := maps.Clone(s.records)
+		maps.Copy(next, updates)
 		var err error
 		snapshot, err = makeSnapshot(next, &timestamp)
 		if err != nil {
@@ -145,7 +147,7 @@ func (s *store) save(body []byte, items []activity) error {
 		return err
 	}
 
-	s.pending = &pendingUpload{digest: digest, records: next, snapshot: snapshot}
+	s.pending = &pendingUpload{digest: digest, updates: updates, snapshot: snapshot}
 	return s.commitPending()
 }
 
@@ -160,7 +162,7 @@ func (s *store) commitPending() error {
 	}
 	s.sequence++
 	s.seen[s.pending.digest] = struct{}{}
-	s.records = s.pending.records
+	maps.Copy(s.records, s.pending.updates)
 	if snapshot := s.pending.snapshot; snapshot != nil {
 		s.snapshot.Store(&snapshot)
 	}
@@ -168,20 +170,29 @@ func (s *store) commitPending() error {
 	return nil
 }
 
-func merge(current map[string]activity, items []activity) (map[string]activity, bool) {
-	next := maps.Clone(current)
+// changedActivities compares only IDs touched by the upload. Resolve repeated
+// IDs in upload order before comparing the final records with the current feed.
+func changedActivities(current map[string]activity, items []activity) map[string]activity {
+	updates := make(map[string]activity)
 	for _, item := range items {
-		previous := next[item.ID]
+		previous, exists := updates[item.ID]
+		if !exists {
+			previous = current[item.ID]
+		}
 		if isTrackKind(item.Kind) && len(previous.Route) > len(item.Route) {
 			item.Route = previous.Route
 			if item.City == nil {
 				item.City = previous.City
 			}
 		}
-		next[item.ID] = item
+		updates[item.ID] = item
 	}
-	equal := maps.EqualFunc(current, next, func(a, b activity) bool { return reflect.DeepEqual(a, b) })
-	return next, !equal
+	for id, item := range updates {
+		if previous, exists := current[id]; exists && reflect.DeepEqual(previous, item) {
+			delete(updates, id)
+		}
+	}
+	return updates
 }
 
 func makeSnapshot(records map[string]activity, updatedAt *time.Time) ([]byte, error) {

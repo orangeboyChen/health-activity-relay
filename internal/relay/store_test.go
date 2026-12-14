@@ -40,8 +40,8 @@ func TestDirectorySyncFailureKeepsSnapshotAndAllowsRetry(t *testing.T) {
 		if err := saveBody(s, body); !errors.Is(err, syncFailure) {
 			t.Fatalf("expected a directory sync failure, got %v", err)
 		}
-		if actual := *s.snapshot.Load(); !bytes.Equal(actual, initial) {
-			t.Fatalf("published an unacknowledged upload: %s", actual)
+		if actual := *s.snapshot.Load(); !bytes.Equal(actual, initial) || len(s.records) != 0 {
+			t.Fatalf("applied an unacknowledged upload: %s", actual)
 		}
 		entries, err := os.ReadDir(s.directory)
 		if err != nil || len(entries) != 1 || filepath.Ext(entries[0].Name()) != ".json" {
@@ -93,5 +93,36 @@ func TestReclassifiedIndoorWorkoutDropsOutdoorRoute(t *testing.T) {
 	if len(feed.Activities) != 1 || feed.Activities[0].Kind != "treadmill" ||
 		len(feed.Activities[0].Route) != 0 || feed.Activities[0].City != nil {
 		t.Fatalf("indoor workout retained outdoor location data: %+v", feed.Activities)
+	}
+}
+
+func TestReplayKeepsSnapshotForBatchWithNoNetChanges(t *testing.T) {
+	dataDir := t.TempDir()
+	s, err := openStore(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	initial := []byte(`{"workouts":[{"id":"unchanged","name":"Yoga","start":"2026-04-01T00:00:00Z","duration":1800}]}`)
+	if err := saveBody(s, initial); err != nil {
+		t.Fatal(err)
+	}
+	before := *s.snapshot.Load()
+
+	batch := []byte(`{"workouts":[
+	  {"id":"unchanged","name":"Yoga","start":"2026-04-01T00:00:00Z","duration":3600},
+	  {"id":"unchanged","name":"Yoga","start":"2026-04-01T00:00:00Z","duration":1800}
+	]}`)
+	if err := saveBody(s, batch); err != nil {
+		t.Fatal(err)
+	}
+	if after := *s.snapshot.Load(); !bytes.Equal(before, after) {
+		t.Fatalf("a batch with no net changes altered the snapshot: %s", after)
+	}
+	recovered, err := openStore(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after := *recovered.snapshot.Load(); !bytes.Equal(before, after) {
+		t.Fatalf("replaying a batch with no net changes altered the snapshot: %s", after)
 	}
 }

@@ -128,3 +128,21 @@ func TestFeedOrderIsDeterministic(t *testing.T) {
 		t.Fatalf("unexpected activity order: %+v", activities)
 	}
 }
+
+func TestClassifyWalkingWithIndoorFlag(t *testing.T) {
+	activities, err := parseWorkouts([]byte(`{"data":{"workouts":[
+	  {"id":"outdoor","name":"Walking","isIndoor":false,"start":"2026-04-01T00:00:00Z","duration":1800,
+	   "distance":{"qty":2.5,"units":"km"},"route":[{"longitude":114.06,"latitude":22.55}]},
+	  {"id":"indoor","name":"Walking","isIndoor":true,"start":"2026-04-01T00:00:00Z","duration":900,
+	   "distance":{"qty":1,"units":"km"},"route":[{"longitude":114.06,"latitude":22.55}]}
+	]}}`))
+	if err != nil || len(activities) != 2 {
+		t.Fatalf("expected outdoor and indoor walks, got %+v (%v)", activities, err)
+	}
+	if outdoor := activities[0]; outdoor.ID != "outdoor" || outdoor.Kind != "walk" || len(outdoor.Route) != 1 {
+		t.Fatalf("expected an outdoor walk with GPS, got %+v", outdoor)
+	}
+	if indoor := activities[1]; indoor.ID != "indoor" || indoor.Kind != "indoor_walk" || len(indoor.Route) != 0 {
+		t.Fatalf("expected an indoor walk without GPS, got %+v", indoor)
+	}
+}

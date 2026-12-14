@@ -108,6 +108,9 @@ func TestIngestExportAndRestart(t *testing.T) {
 	if len(feed.Activities) != 1 || feed.Activities[0].DurationMinutes != 29 || len(feed.Activities[0].Route) != 2 {
 		t.Fatalf("updated workout did not preserve its GPS route: %s", before)
 	}
+	if city := feed.Activities[0].City; city == nil || city.Name != "深圳" {
+		t.Fatalf("updated workout lost the city of the retained GPS route: %s", before)
+	}
 	handler = testHandler(t, config)
 	if actual := export(t, handler); !bytes.Equal(actual, before) {
 		t.Fatalf("recovered feed differs after restart: %s", actual)

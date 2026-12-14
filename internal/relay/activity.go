@@ -82,7 +82,7 @@ var workoutKinds = map[string]string{
 	"Treadmill Running": "treadmill", "室内 跑步": "treadmill", "室内跑步": "treadmill", "跑步机": "treadmill",
 	"Hiking": "hike", "Hike": "hike", "Outdoor Hike": "hike", "徒步": "hike",
 	"户外 徒步": "hike", "登山": "hike", "健行": "hike",
-	"Outdoor Walk": "walk", "户外 步行": "walk", "户外步行": "walk",
+	"Walking": "walk", "Outdoor Walk": "walk", "户外 步行": "walk", "户外步行": "walk",
 	"Indoor Walk": "indoor_walk", "Indoor Walking": "indoor_walk", "室内 步行": "indoor_walk", "室内步行": "indoor_walk",
 	"Volleyball": "volleyball", "排球": "volleyball",
 	"Swimming": "swim", "Pool Swim": "swim", "Open Water Swim": "swim", "游泳": "swim",
@@ -135,7 +135,7 @@ func (source workout) activity() (activity, bool) {
 		switch {
 		case kind == "run":
 			kind = "treadmill"
-		case kind == "walk" || name == "Walking":
+		case kind == "walk":
 			kind = "indoor_walk"
 		}
 	}
@@ -145,7 +145,7 @@ func (source workout) activity() (activity, bool) {
 		return activity{}, false
 	}
 	distance, _ := source.Distance.convert(distanceUnits)
-	track := kind == "run" || kind == "walk" || kind == "hike"
+	track := isTrackKind(kind)
 	if track && distance < 2 {
 		return activity{}, false
 	}
@@ -181,6 +181,10 @@ func (source workout) activity() (activity, bool) {
 		result.BestEfforts = bestEfforts(source.Splits)
 	}
 	return result, true
+}
+
+func isTrackKind(kind string) bool {
+	return kind == "run" || kind == "walk" || kind == "hike"
 }
 
 func parseDate(input string) time.Time {

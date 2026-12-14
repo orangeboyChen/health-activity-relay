@@ -16,7 +16,7 @@ docker run -d --name health-activity-relay \
   ghcr.io/orangeboychen/health-activity-relay:v1.0.0
 ```
 
-Put the service behind an HTTPS reverse proxy for phone uploads or remote builds. On Kubernetes, mount a writable persistent volume at `/data` for UID and GID `65532`. Use one writer for the data directory and a `Recreate` deployment strategy so Pods never overlap. Back up the volume if you want to keep the original exports.
+Put the service behind an HTTPS reverse proxy for phone uploads or remote builds. On Kubernetes, mount a writable persistent volume at `/data` for UID and GID `65532`. Use one writer for the data directory and a `Recreate` deployment strategy so Pods never overlap. Use a filesystem that supports syncing directory entries. Back up the volume if you want to keep the original exports.
 
 The ingest and read tokens are independent. Give the phone the ingest token and give the build only the read token. Store them as secrets on the systems that use them.
 
@@ -49,7 +49,7 @@ The app's background execution depends on iOS. A successful upload is available 
 
 The feed contains activity IDs, sport kinds, start times in UTC, distances in kilometers, durations in minutes, and GPS points in `[longitude, latitude]` order. Optional fields include ascent, weather, city, and running best efforts when the export contains sufficient data. Place names are carried through when provided in the export. The feed follows the existing [blog activity schema](https://github.com/orangeboyChen/blog). As in the blog, outdoor runs, walks, and hikes under 2 km and unsupported sport names are omitted.
 
-Uploads are authenticated before the body is read. A malformed document returns `400`, a non-JSON content type returns `415`, and an oversized request returns `413`. If persistence fails, the relay returns `503` and keeps serving the previous feed. The relay stores original JSON files in `DATA_DIR/uploads` and replays them on restart. It merges workouts by ID and keeps the longer GPS route when a repeated workout contains fewer points.
+Uploads are authenticated before the body is read. A malformed document returns `400`, a non-JSON content type returns `415`, and an oversized request returns `413`. If persistence fails, the relay returns `503` and keeps serving the previous feed. The relay stores original JSON files in `DATA_DIR/uploads` and replays them on restart. It merges workouts by ID and keeps the longer GPS route when a repeated outdoor workout contains fewer points. It also preserves the city associated with a retained route when the newer export has no city.
 
 The normalized feed still includes complete GPS tracks. Any track included in a public static build will be accessible to visitors.
 

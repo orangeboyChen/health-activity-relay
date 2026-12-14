@@ -30,11 +30,25 @@ type store struct {
 	seen      map[[sha256.Size]byte]struct{}
 	sequence  uint64
 	snapshot  atomic.Pointer[[]byte]
+	pending   *pendingUpload
+
+	syncArchive func(string) error
+}
+
+type pendingUpload struct {
+	digest   [sha256.Size]byte
+	records  map[string]activity
+	snapshot []byte
 }
 
 func openStore(dataDir string) (*store, error) {
 	directory := filepath.Join(dataDir, "uploads")
-	if err := os.MkdirAll(directory, 0o700); err != nil {
+	if err := makeDirectory(directory); err != nil {
+		return nil, err
+	}
+	// A prior process may have exited between renaming an upload and
+	// syncing its directory. Make the recovered journal durable first.
+	if err := syncDirectory(directory); err != nil {
 		return nil, err
 	}
 	entries, err := os.ReadDir(directory)
@@ -42,9 +56,10 @@ func openStore(dataDir string) (*store, error) {
 		return nil, err
 	}
 	store := &store{
-		directory: directory,
-		records:   make(map[string]activity),
-		seen:      make(map[[sha256.Size]byte]struct{}),
+		directory:   directory,
+		records:     make(map[string]activity),
+		seen:        make(map[[sha256.Size]byte]struct{}),
+		syncArchive: syncDirectory,
 	}
 	var updatedAt *time.Time
 	for _, entry := range entries {
@@ -104,6 +119,12 @@ func (s *store) save(body []byte, items []activity) error {
 	digest := sha256.Sum256(body)
 	s.mu.Lock()
 	defer s.mu.Unlock()
+
+	// A rename can succeed even when syncing its directory fails. Finish
+	// that upload before assigning another journal sequence.
+	if err := s.commitPending(); err != nil {
+		return err
+	}
 	if _, exists := s.seen[digest]; exists {
 		return nil
 	}
@@ -124,12 +145,26 @@ func (s *store) save(body []byte, items []activity) error {
 		return err
 	}
 
-	s.sequence = sequence
-	s.seen[digest] = struct{}{}
-	s.records = next
-	if changed {
+	s.pending = &pendingUpload{digest: digest, records: next, snapshot: snapshot}
+	return s.commitPending()
+}
+
+// commitPending publishes an upload only after its archive entry is durable.
+// It leaves the old snapshot available if the directory sync fails.
+func (s *store) commitPending() error {
+	if s.pending == nil {
+		return nil
+	}
+	if err := s.syncArchive(s.directory); err != nil {
+		return err
+	}
+	s.sequence++
+	s.seen[s.pending.digest] = struct{}{}
+	s.records = s.pending.records
+	if snapshot := s.pending.snapshot; snapshot != nil {
 		s.snapshot.Store(&snapshot)
 	}
+	s.pending = nil
 	return nil
 }
 
@@ -137,8 +172,11 @@ func merge(current map[string]activity, items []activity) (map[string]activity, 
 	next := maps.Clone(current)
 	for _, item := range items {
 		previous := next[item.ID]
-		if len(previous.Route) > len(item.Route) {
+		if isTrackKind(item.Kind) && len(previous.Route) > len(item.Route) {
 			item.Route = previous.Route
+			if item.City == nil {
+				item.City = previous.City
+			}
 		}
 		next[item.ID] = item
 	}
@@ -178,4 +216,39 @@ func archiveUpload(directory, name string, body []byte) error {
 		return err
 	}
 	return os.Rename(file.Name(), filepath.Join(directory, name))
+}
+
+// makeDirectory persists each newly created directory entry in its parent.
+func makeDirectory(path string) error {
+	parent := filepath.Dir(path)
+	err := os.Mkdir(path, 0o700)
+	if errors.Is(err, os.ErrNotExist) && parent != path {
+		if err := makeDirectory(parent); err != nil {
+			return err
+		}
+		err = os.Mkdir(path, 0o700)
+	}
+	if errors.Is(err, os.ErrExist) {
+		if info, statErr := os.Stat(path); statErr == nil && info.IsDir() {
+			return syncDirectory(parent)
+		}
+	}
+	if err != nil {
+		return err
+	}
+	if err := syncDirectory(parent); err != nil {
+		// This directory is still empty and can be created again on retry.
+		_ = os.Remove(path)
+		return err
+	}
+	return nil
+}
+
+func syncDirectory(path string) error {
+	directory, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer directory.Close()
+	return directory.Sync()
 }

@@ -1,0 +1,97 @@
+package relay
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+func saveBody(s *store, body []byte) error {
+	items, err := parseWorkouts(body)
+	if err != nil {
+		return err
+	}
+	return s.save(body, items)
+}
+
+func TestDirectorySyncFailureKeepsSnapshotAndAllowsRetry(t *testing.T) {
+	dataDir := filepath.Join(t.TempDir(), "nested", "data")
+	s, err := openStore(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	initial := *s.snapshot.Load()
+	first := readFixture(t)
+	second := []byte(`{"workouts":[{"id":"later","name":"Yoga","start":"2026-04-01T00:00:00Z","duration":1800}]}`)
+
+	syncFailure := errors.New("directory temporarily unavailable")
+	syncWorks := false
+	s.syncArchive = func(path string) error {
+		if !syncWorks {
+			return syncFailure
+		}
+		return syncDirectory(path)
+	}
+
+	for _, body := range [][]byte{first, second} {
+		if err := saveBody(s, body); !errors.Is(err, syncFailure) {
+			t.Fatalf("expected a directory sync failure, got %v", err)
+		}
+		if actual := *s.snapshot.Load(); !bytes.Equal(actual, initial) {
+			t.Fatalf("published an unacknowledged upload: %s", actual)
+		}
+		entries, err := os.ReadDir(s.directory)
+		if err != nil || len(entries) != 1 || filepath.Ext(entries[0].Name()) != ".json" {
+			t.Fatalf("expected only the first renamed upload, got %v (%v)", entries, err)
+		}
+	}
+
+	syncWorks = true
+	if err := saveBody(s, first); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := os.ReadDir(s.directory)
+	if err != nil || len(entries) != 1 || bytes.Equal(*s.snapshot.Load(), initial) {
+		t.Fatalf("the retry should publish the pending entry once: %v (%v)", entries, err)
+	}
+	if err := saveBody(s, second); err != nil {
+		t.Fatal(err)
+	}
+	recovered, err := openStore(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want, actual := *s.snapshot.Load(), *recovered.snapshot.Load(); !bytes.Equal(want, actual) {
+		t.Fatalf("replay did not preserve the committed activity order: %s, want %s", actual, want)
+	}
+	var feed activityFeed
+	if err := json.Unmarshal(*recovered.snapshot.Load(), &feed); err != nil || len(feed.Activities) != 2 {
+		t.Fatalf("expected two durable activities after recovery: %+v (%v)", feed, err)
+	}
+}
+
+func TestReclassifiedIndoorWorkoutDropsOutdoorRoute(t *testing.T) {
+	s, err := openStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := saveBody(s, readFixture(t)); err != nil {
+		t.Fatal(err)
+	}
+	indoor := []byte(`{"workouts":[{"id":"smoke-run-001","name":"Running","isIndoor":true,
+	  "start":"2026-03-03T23:00:00Z","duration":1800,"distance":{"qty":5,"units":"km"}}]}`)
+	if err := saveBody(s, indoor); err != nil {
+		t.Fatal(err)
+	}
+	var feed activityFeed
+	if err := json.Unmarshal(*s.snapshot.Load(), &feed); err != nil {
+		t.Fatal(err)
+	}
+	if len(feed.Activities) != 1 || feed.Activities[0].Kind != "treadmill" ||
+		len(feed.Activities[0].Route) != 0 || feed.Activities[0].City != nil {
+		t.Fatalf("indoor workout retained outdoor location data: %+v", feed.Activities)
+	}
+}

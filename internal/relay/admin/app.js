@@ -1,8 +1,9 @@
 const find = (id) => document.getElementById(id);
-const date = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" });
+let date = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" });
 const distance = new Intl.NumberFormat(undefined, { maximumFractionDigits: 2 });
 let selected = [];
-let activities = [];
+let activityPage = 1;
+let pendingList;
 let suggestions = new Map();
 
 async function api(path, options) {
@@ -69,11 +70,35 @@ function summary(item) {
   return date.format(new Date(item.date)) + " · " + distance.format(item.distanceKm) + " km";
 }
 
-function renderActivities() {
-  const filter = find("filter").value;
-  const visible = activities.filter((item) => filter === "all" || item.deleted === (filter === "deleted"));
+const activityKinds = {
+  run: "Running", hike: "Hiking", walk: "Walking", indoor_walk: "Indoor walking",
+  treadmill: "Treadmill", volleyball: "Volleyball", swim: "Swimming", strength: "Strength",
+  yoga: "Yoga", elliptical: "Elliptical", stair: "Stair climbing",
+};
+
+function selectOptions(select, values, placeholder, label = value => value) {
+  const current = select.value;
+  const next = values.map(String);
+  if (current && !next.includes(current)) next.push(current);
+  select.replaceChildren(new Option(placeholder, ""), ...next.map(value => new Option(label(value), value)));
+  select.value = current;
+}
+
+function renderActivities(page) {
+  const visible = page.items;
+  const filtered = find("kind-filter").value || find("year-filter").value;
   find("empty").hidden = visible.length > 0;
-  find("empty").textContent = filter === "deleted" ? "No deleted activities." : "No activities to show.";
+  find("empty").textContent = filtered ? "No activities match these filters."
+    : find("filter").value === "deleted" ? "No deleted activities." : "No activities to show.";
+  find("pagination").hidden = page.total === 0;
+  if (page.total) {
+    const first = (page.page - 1) * page.limit + 1;
+    const last = first + visible.length - 1;
+    find("page-range").textContent = distance.format(first) + "–" + distance.format(last)
+      + " of " + distance.format(page.total) + " activities";
+  }
+  find("previous-page").disabled = page.page <= 1;
+  find("next-page").disabled = page.page >= page.pages;
   find("activities").replaceChildren(...visible.map((item) => {
     const row = node("article");
     row.className = "row";
@@ -99,8 +124,28 @@ function renderActivities() {
 }
 
 async function loadActivities() {
-  activities = await api("activities");
-  renderActivities();
+  pendingList?.abort();
+  pendingList = new AbortController();
+  const signal = pendingList.signal;
+  const query = new URLSearchParams({
+    page: activityPage,
+    status: find("filter").value,
+    kind: find("kind-filter").value,
+    year: find("year-filter").value,
+  });
+  try {
+    const page = await api("activities?" + query, { signal });
+    if (signal.aborted) return;
+    activityPage = page.page;
+    date = new Intl.DateTimeFormat(undefined, {
+      dateStyle: "medium", timeStyle: "short", timeZone: page.timeZone,
+    });
+    selectOptions(find("kind-filter"), page.kinds, "All types", kind => activityKinds[kind] || kind);
+    selectOptions(find("year-filter"), page.years, "All years");
+    renderActivities(page);
+  } catch (error) {
+    if (!signal.aborted) throw error;
+  }
 }
 
 function renderPreview(preview) {
@@ -170,7 +215,24 @@ find("commit").onclick = action(find("commit"), async () => {
   await loadActivities();
 });
 find("cancel").onclick = () => { find("preview").hidden = true; };
-find("filter").onchange = renderActivities;
+for (const field of ["filter", "year-filter", "kind-filter"]) {
+  find(field).onchange = () => {
+    activityPage = 1;
+    loadActivities().catch(error => feedback(error.message, true));
+  };
+}
+for (const [id, delta] of [["previous-page", -1], ["next-page", 1]]) {
+  const button = find(id);
+  button.onclick = async () => {
+    activityPage += delta;
+    try {
+      await loadActivities();
+    } catch (error) {
+      activityPage -= delta;
+      feedback(error.message, true);
+    }
+  };
+}
 find("enroll").onsubmit = action(find("enroll").querySelector("button"), () => passkey(true, find("token").value));
 find("login").onclick = action(find("login"), () => passkey(false));
 find("add-key").onclick = action(find("add-key"), () => passkey(true));

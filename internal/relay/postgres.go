@@ -319,16 +319,6 @@ func eligibleMerge(ctx context.Context, tx *sql.Tx, item activity, target string
 	return eligible, err
 }
 
-func (s postgresStore) list(ctx context.Context) ([]byte, error) {
-	var data []byte
-	err := s.db.QueryRowContext(ctx, `SELECT COALESCE(jsonb_agg((a.data - 'route') ||
-		jsonb_build_object('deleted',a.deleted,'sources',COALESCE((SELECT jsonb_agg(jsonb_build_object(
-			'type',s.source,'file',s.original_id) ORDER BY s.source,s.source_id)
-			FROM relay_sources s WHERE s.activity_id=a.id),'[]'::jsonb))
-		ORDER BY a.started DESC,a.id),'[]'::jsonb) FROM relay_activities a`).Scan(&data)
-	return data, err
-}
-
 func (s postgresStore) setDeleted(ctx context.Context, id string, deleted bool) error {
 	return s.write(ctx, func(tx *sql.Tx) (bool, error) {
 		var current bool

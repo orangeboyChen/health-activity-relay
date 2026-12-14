@@ -15,6 +15,7 @@ import (
 
 	"github.com/go-webauthn/webauthn/protocol"
 	"github.com/go-webauthn/webauthn/webauthn"
+	"golang.org/x/net/publicsuffix"
 )
 
 type adminUser struct{ keys []webauthn.Credential }
@@ -54,8 +55,23 @@ func newPasskeys(db *sql.DB, c ManagementConfig) (*passkeys, error) {
 	if c.BootstrapToken != "" && (!validToken(c.BootstrapToken) || len(c.BootstrapToken) < 32) {
 		return nil, errors.New("ADMIN_BOOTSTRAP_TOKEN must be at least 32 characters without whitespace")
 	}
+	host := strings.ToLower(u.Hostname())
+	rpID := strings.ToLower(strings.TrimSpace(c.RPID))
+	if rpID == "" {
+		rpID = host
+	}
+	if rpID != host {
+		suffix, _ := publicsuffix.PublicSuffix(rpID)
+		if !strings.HasSuffix(host, "."+rpID) || suffix == rpID {
+			return nil, errors.New("WEBAUTHN_RP_ID must be the admin hostname or one of its registrable parent domains")
+		}
+	}
+	name := strings.TrimSpace(c.RPDisplayName)
+	if name == "" {
+		name = "Health Activity Relay"
+	}
 	engine, err := webauthn.New(&webauthn.Config{
-		RPID: u.Hostname(), RPDisplayName: "Health Activity Relay", RPOrigins: []string{u.Scheme + "://" + u.Host},
+		RPID: rpID, RPDisplayName: name, RPOrigins: []string{u.Scheme + "://" + u.Host},
 		AuthenticatorSelection: protocol.AuthenticatorSelection{UserVerification: protocol.VerificationRequired},
 	})
 	return &passkeys{db: db, engine: engine, bootstrap: c.BootstrapToken, openSetup: c.OpenSetup, flows: make(map[string]challenge), sessions: make(map[string]time.Time)}, err

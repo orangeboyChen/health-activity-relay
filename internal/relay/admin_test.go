@@ -225,18 +225,20 @@ func TestManagedActivityLifecycle(t *testing.T) {
 	session := signIn("register", setupToken, nil, key)
 	check(do("POST", "/admin/api/register/begin", "", nil, setupToken, adminOrigin), 401, "administrator")
 	check(do("GET", "/admin/api/status", "", nil, "", "", session), 200, `"signedIn":true`)
-	var list []struct {
-		ID      string `json:"id"`
-		Sources []struct {
-			File string `json:"file"`
-		} `json:"sources"`
+	var listing struct {
+		Items []struct {
+			ID      string `json:"id"`
+			Sources []struct {
+				File string `json:"file"`
+			} `json:"sources"`
+		} `json:"items"`
 	}
 	before := do("GET", "/admin/api/activities", "", nil, "", "", session)
 	check(before, 200, "smoke-run-001")
-	if err := json.Unmarshal(before.Body.Bytes(), &list); err != nil || len(list) != 1 || len(list[0].Sources) != 1 {
+	if err := json.Unmarshal(before.Body.Bytes(), &listing); err != nil || len(listing.Items) != 1 || len(listing.Items[0].Sources) != 1 {
 		t.Fatalf("legacy import: %s", before.Body)
 	}
-	jsonID := list[0].Sources[0].File
+	jsonID := listing.Items[0].Sources[0].File
 	check(do("GET", "/admin/api/files/"+jsonID, "", nil, "", "", session), 200, `"workouts"`)
 	check(do("GET", "/admin/api/files/invalid", "", nil, "", "", session), 404, "not found")
 	check(do("DELETE", "/admin/api/activities/invalid", "", nil, "", adminOrigin, session), 404, "not found")
@@ -267,10 +269,10 @@ func TestManagedActivityLifecycle(t *testing.T) {
 	check(post("import", "short.tcx", []byte(short), ""), 204, "")
 	withSources := do("GET", "/admin/api/activities", "", nil, "", "", session)
 	check(withSources, 200, "1.2")
-	if err := json.Unmarshal(withSources.Body.Bytes(), &list); err != nil || len(list) != 2 || len(list[0].Sources) != 2 {
+	if err := json.Unmarshal(withSources.Body.Bytes(), &listing); err != nil || len(listing.Items) != 2 || len(listing.Items[0].Sources) != 2 {
 		t.Fatalf("expected one merged activity and a short run: %s", withSources.Body)
 	}
-	tcxID := list[0].Sources[1].File
+	tcxID := listing.Items[0].Sources[1].File
 	check(do("GET", "/admin/api/files/"+tcxID, "", nil, "", "", session), 200, "TrainingCenterDatabase")
 
 	check(do("DELETE", "/admin/api/activities/smoke-run-001", "", nil, "", adminOrigin, session), 204, "")

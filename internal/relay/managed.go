@@ -27,6 +27,9 @@ type ManagementConfig struct {
 	AccessKey      string
 	SecretKey      string
 	Origin         string
+	RPID           string
+	RPDisplayName  string
+	ActivityZone   string
 	BootstrapToken string
 	TCXLimit       int64
 	ImportLegacy   bool
@@ -39,6 +42,7 @@ func ManagementFromEnv(env func(string) string) (ManagementConfig, error) {
 		DatabaseURL: env("DATABASE_URL"), Endpoint: env("S3_ENDPOINT"),
 		Bucket: env("S3_BUCKET"), Region: env("S3_REGION"), AccessKey: env("S3_ACCESS_KEY"),
 		SecretKey: env("S3_SECRET_KEY"), Origin: env("ADMIN_ORIGIN"),
+		RPID: env("WEBAUTHN_RP_ID"), RPDisplayName: env("WEBAUTHN_RP_DISPLAY_NAME"), ActivityZone: env("ACTIVITY_TIME_ZONE"),
 		BootstrapToken: env("ADMIN_BOOTSTRAP_TOKEN"), TCXLimit: 64 * 1024 * 1024,
 	}
 	if c.DatabaseURL == "" {

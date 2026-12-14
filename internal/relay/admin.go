@@ -10,6 +10,8 @@ import (
 	"mime"
 	"net/http"
 	"strings"
+	"time"
+	_ "time/tzdata"
 )
 
 //go:embed admin
@@ -22,6 +24,7 @@ type adminService struct {
 	origin string
 	host   string
 	limit  int64
+	zone   *time.Location
 }
 
 func newAdmin(store postgresStore, config ManagementConfig, logger *slog.Logger) (*adminService, error) {
@@ -29,8 +32,15 @@ func newAdmin(store postgresStore, config ManagementConfig, logger *slog.Logger)
 	if err != nil {
 		return nil, err
 	}
+	zone := time.UTC
+	if config.ActivityZone != "" {
+		zone, err = time.LoadLocation(config.ActivityZone)
+		if err != nil || zone == time.Local {
+			return nil, errors.New("ACTIVITY_TIME_ZONE must be a valid IANA time zone")
+		}
+	}
 	u, _ := parseServiceURL(config.Origin)
-	return &adminService{store: store, keys: keys, logger: logger, origin: strings.TrimSuffix(config.Origin, "/"), host: u.Host, limit: config.TCXLimit}, nil
+	return &adminService{store: store, keys: keys, logger: logger, origin: strings.TrimSuffix(config.Origin, "/"), host: u.Host, limit: config.TCXLimit, zone: zone}, nil
 }
 
 func (a *adminService) mount(root *http.ServeMux) {
@@ -117,7 +127,12 @@ func (a *adminService) failed(w http.ResponseWriter, err error) {
 	http.Error(w, "management service is temporarily unavailable", 503)
 }
 func (a *adminService) activities(w http.ResponseWriter, r *http.Request) {
-	items, err := a.store.list(r.Context())
+	filter, err := parseActivityList(r.URL.Query(), a.zone)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	items, err := a.store.list(r.Context(), filter)
 	if err != nil {
 		a.failed(w, err)
 		return

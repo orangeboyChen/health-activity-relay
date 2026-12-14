@@ -41,3 +41,9 @@ label { display: inline-flex; align-items: center; flex-wrap: wrap; gap: .45rem;
 .row button { min-height: 2.2rem; }
 .row a { color: var(--green); }
 @media (max-width: 670px) { .row { grid-template-columns: 1fr 1fr; } .actions { font-size: .9rem; } }
+
+.filters, #pagination { display: flex; align-items: center; flex-wrap: wrap; gap: .65rem; }
+#pagination { justify-content: space-between; border-top: 1px solid var(--line); padding-block: .85rem; }
+#page-range { margin: 0; font-variant-numeric: tabular-nums; }
+
+.filter-control { display: flex; align-items: center; gap: .35rem; }

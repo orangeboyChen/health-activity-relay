@@ -39,16 +39,19 @@ Copy `.env.example` to `.env` and fill in the values for your deployment. The ap
 | `S3_ENDPOINT`, `S3_BUCKET` | The RustFS or S3-compatible endpoint and an existing private bucket. |
 | `S3_ACCESS_KEY`, `S3_SECRET_KEY`, `S3_REGION` | Credentials scoped to the archive bucket and optional region. |
 | `ADMIN_ORIGIN` | The exact origin used to access `/admin/`, including any non-default port. Use HTTPS for remote access. `http://localhost` is supported for local trials. |
+| `WEBAUTHN_RP_ID` | Optional Passkey RP ID. Defaults to the hostname in `ADMIN_ORIGIN`. An explicit value can also be a registrable parent domain. |
+| `WEBAUTHN_RP_DISPLAY_NAME` | Optional service name shown in Passkey prompts. Defaults to `Health Activity Relay`. |
+| `ACTIVITY_TIME_ZONE` | IANA time zone used for activity dates and year filters. Defaults to `UTC`. |
 | `ADMIN_OPEN_SETUP` | Allow access to the management page without signing in until the first passkey is enrolled. Keep the page on loopback or behind trusted access when enabled. Defaults to `false`. |
 | `ADMIN_BOOTSTRAP_TOKEN` | One-time token for enrolling the first administrator. Generate it with `openssl rand -hex 32`. |
 | `MAX_TCX_BYTES` | Maximum multipart upload size and total decompressed TCX bytes. Defaults to 64 MiB. |
 | `IMPORT_LEGACY_UPLOADS` | Set to `true` to import the old `DATA_DIR/uploads` archive in journal order at startup. |
 
-Open `/admin/` and use the setup token to create the first passkey. For a loopback-only trial, set `ADMIN_OPEN_SETUP=true` and use **Add a passkey** when you want to protect the page. The first registration closes open setup and disables the setup token. Use **Sign in with a passkey** on subsequent visits. The browser opens the passkey picker directly. Run one replica for browser sessions, which expire after twelve hours and end when the service restarts.
+Open `/admin/` and use the setup token to create the first passkey. For a loopback-only trial, set `ADMIN_OPEN_SETUP=true` and use **Add a passkey** when you want to protect the page. The first registration closes open setup and disables the setup token. Use **Sign in with a passkey** on subsequent visits. The browser opens the passkey picker directly. Choose the production RP ID before enrolling. Changing it requires enrolling a credential for the new RP ID. Run one replica for browser sessions, which expire after twelve hours and end when the service restarts.
 
 In **Import activities**, choose or drop TCX files or ZIP archives. Preview lists valid activities, duplicates, and unreadable files. When an Apple Health activity has a similar start time, distance, and duration, select it to attach the TCX to that activity or leave the import separate. Confirm to save. Imports keep original TCX files downloadable in the activity list. Imported runs below 2 km are included in the managed feed. A site with its own distance cutoff needs to allow short activities to count them.
 
-Deleting an activity removes it from the feed and keeps it in the Deleted filter. Restoring it makes it visible again. Automatic reimports respect this state. The public site reflects changes after its next successful build.
+The activity list shows 25 rows per page and filters by type, calendar year, and deletion status. Deleting an activity removes it from the feed and keeps it in the Deleted filter. Restoring it makes it visible again. Automatic reimports respect this state. The public site reflects changes after its next successful build.
 
 PostgreSQL stores normalized activities, source links, deletion state, and passkey records. RustFS stores gzip-compressed originals under content-addressed keys. The same bytes are saved once and each source activity is counted once. Back up PostgreSQL and the archive bucket together. The legacy filesystem mode remains available without `DATABASE_URL`.
 

@@ -5,7 +5,6 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -16,6 +15,8 @@ import (
 	"github.com/go-webauthn/webauthn/protocol"
 	"github.com/go-webauthn/webauthn/webauthn"
 	"golang.org/x/net/publicsuffix"
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 type adminUser struct{ keys []webauthn.Credential }
@@ -33,7 +34,7 @@ type challenge struct {
 }
 
 type passkeys struct {
-	db        *sql.DB
+	db        *gorm.DB
 	engine    *webauthn.WebAuthn
 	bootstrap string
 	openSetup bool
@@ -47,7 +48,7 @@ const (
 	sessionCookie = "__Host-relay-session"
 )
 
-func newPasskeys(db *sql.DB, c ManagementConfig) (*passkeys, error) {
+func newPasskeys(db *gorm.DB, c ManagementConfig) (*passkeys, error) {
 	u, err := parseServiceURL(c.Origin)
 	if err != nil || (u.Scheme != "https" && !strings.EqualFold(u.Hostname(), "localhost")) {
 		return nil, errors.New("ADMIN_ORIGIN must use HTTPS or http://localhost for local access")
@@ -78,24 +79,26 @@ func newPasskeys(db *sql.DB, c ManagementConfig) (*passkeys, error) {
 }
 
 func (p *passkeys) user(ctx context.Context) (adminUser, error) {
-	rows, err := p.db.QueryContext(ctx, "SELECT credential FROM relay_passkeys ORDER BY id")
-	if err != nil {
+	var rows []relayPasskeyRow
+	if err := p.db.WithContext(ctx).Select("credential").Order(clause.OrderByColumn{Column: clause.Column{Name: "id"}}).
+		Find(&rows).Error; err != nil {
 		return adminUser{}, err
 	}
-	defer rows.Close()
-	u := adminUser{}
-	for rows.Next() {
-		var data []byte
-		var key webauthn.Credential
-		if err := rows.Scan(&data); err != nil {
-			return u, err
+	u := adminUser{keys: make([]webauthn.Credential, len(rows))}
+	for i, row := range rows {
+		if err := json.Unmarshal(row.Credential, &u.keys[i]); err != nil {
+			return adminUser{}, err
 		}
-		if err := json.Unmarshal(data, &key); err != nil {
-			return u, err
-		}
-		u.keys = append(u.keys, key)
 	}
-	return u, rows.Err()
+	return u, nil
+}
+
+func passkeyEnrolled(db *gorm.DB) (bool, error) {
+	err := db.Select("id").Take(&relayPasskeyRow{}).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return false, nil
+	}
+	return err == nil, err
 }
 
 func cookieValue(r *http.Request, name string) string {
@@ -228,25 +231,24 @@ func (p *passkeys) save(ctx context.Context, key *webauthn.Credential, register,
 	if err != nil {
 		return err
 	}
+	db := p.db.WithContext(ctx)
+	row := relayPasskeyRow{ID: key.ID, Credential: data}
 	if !register {
-		_, err = p.db.ExecContext(ctx, "UPDATE relay_passkeys SET credential=$2 WHERE id=$1", key.ID, data)
-		return err
+		return db.Model(&row).Update("credential", row.Credential).Error
 	}
-	tx, err := p.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	if _, err = tx.ExecContext(ctx, "SELECT id FROM relay_state WHERE id=1 FOR UPDATE"); err != nil {
-		return err
-	}
-	result, err := tx.ExecContext(ctx, `INSERT INTO relay_passkeys(id,credential) SELECT $1,$2
-		WHERE $3 OR NOT EXISTS(SELECT 1 FROM relay_passkeys)`, key.ID, data, authenticated)
-	if err != nil {
-		return err
-	}
-	if count, _ := result.RowsAffected(); count != 1 {
-		return errors.New("administrator already enrolled")
-	}
-	return tx.Commit()
+	return db.Transaction(func(tx *gorm.DB) error {
+		if err := lockRelayState(tx); err != nil {
+			return err
+		}
+		if !authenticated {
+			enrolled, err := passkeyEnrolled(tx)
+			if err != nil {
+				return err
+			}
+			if enrolled {
+				return errors.New("administrator already enrolled")
+			}
+		}
+		return tx.Create(&row).Error
+	})
 }

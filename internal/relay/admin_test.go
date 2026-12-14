@@ -7,7 +7,6 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/sha256"
-	"database/sql"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
@@ -18,6 +17,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -38,27 +38,32 @@ func databaseForTest(t *testing.T) string {
 	if raw == "" {
 		t.Skip("set TEST_DATABASE_URL for managed integration tests")
 	}
-	ctx := t.Context()
-	admin, err := sql.Open("pgx", raw)
+	target, err := url.Parse(raw)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatal("invalid test database URL")
 	}
-	schema := "relay_test_" + strings.ToLower(rand.Text())
-	if _, err = admin.ExecContext(ctx, "CREATE SCHEMA "+schema); err != nil {
-		t.Fatal(err)
+	maintenance := *target
+	password, _ := target.User.Password()
+	maintenance.User = url.User(target.User.Username())
+	name := "relay_test_" + strings.ToLower(rand.Text())
+	command := func(ctx context.Context, tool string, args ...string) ([]byte, error) {
+		args = append([]string{"--no-password", "--maintenance-db", maintenance.String()}, args...)
+		cmd := exec.CommandContext(ctx, tool, args...)
+		cmd.Env = append(os.Environ(), "PGPASSWORD="+password)
+		return cmd.CombinedOutput()
+	}
+	if out, err := command(t.Context(), "createdb", name); err != nil {
+		t.Fatalf("create test database: %v: %s", err, out)
 	}
 	t.Cleanup(func() {
-		defer admin.Close()
-		_, _ = admin.ExecContext(context.Background(), "DROP SCHEMA "+schema+" CASCADE")
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if out, err := command(ctx, "dropdb", "--if-exists", "--force", name); err != nil {
+			t.Errorf("drop test database: %v: %s", err, out)
+		}
 	})
-	u, err := url.Parse(raw)
-	if err != nil {
-		t.Fatal(err)
-	}
-	q := u.Query()
-	q.Set("search_path", schema)
-	u.RawQuery = q.Encode()
-	return u.String()
+	target.Path, target.RawPath = "/"+name, ""
+	return target.String()
 }
 func managedForTest(t *testing.T) (Config, ManagementConfig, http.Handler) {
 	t.Helper()
@@ -352,15 +357,12 @@ func (a unavailableArchive) get(context.Context, string) (io.ReadCloser, error) 
 }
 
 func TestManagedArchiveFailureAndClosedDatabase(t *testing.T) {
-	db, err := sql.Open("pgx", databaseForTest(t))
+	ctx := t.Context()
+	db, closeDB, err := openPostgres(ctx, databaseForTest(t))
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
-	ctx := t.Context()
-	if err := migratePostgres(ctx, db); err != nil {
-		t.Fatal(err)
-	}
+	defer closeDB()
 	s := postgresStore{db: db, archive: unavailableArchive{}}
 	if err := s.ingestBody(ctx, readFixture(t)); err == nil {
 		t.Fatal("unarchived upload was acknowledged")
@@ -369,7 +371,7 @@ func TestManagedArchiveFailureAndClosedDatabase(t *testing.T) {
 	if err != nil || bytes.Contains(data, []byte("smoke-run-001")) {
 		t.Fatalf("unarchived activity was published: %s, %v", data, err)
 	}
-	if _, err = db.ExecContext(ctx, `INSERT INTO relay_originals VALUES('broken','dummy','original.tcx','tcx')`); err != nil {
+	if err = db.Create(&relayOriginalRow{ID: "broken", Key: "dummy", Name: "original.tcx", Type: "tcx"}).Error; err != nil {
 		t.Fatal(err)
 	}
 	for _, corrupted := range []bool{false, true} {
@@ -404,9 +406,7 @@ func TestManagedArchiveFailureAndClosedDatabase(t *testing.T) {
 	a.keys.flows["login"] = challenge{session: &webauthn.SessionData{}, until: time.Now().Add(time.Hour)}
 	mux := http.NewServeMux()
 	a.mount(mux)
-	if err = db.Close(); err != nil {
-		t.Fatal(err)
-	}
+	closeDB()
 	for _, item := range []struct{ method, path string }{
 		{"GET", "/admin/api/status"}, {"GET", "/admin/api/activities"}, {"GET", "/admin/api/files/broken"},
 		{"DELETE", "/admin/api/activities/broken"}, {"POST", "/admin/api/login/begin"}, {"POST", "/admin/api/login/finish"},

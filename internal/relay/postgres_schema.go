@@ -2,53 +2,52 @@ package relay
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"fmt"
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/stdlib"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
+	"gorm.io/gorm/logger"
 )
 
 type relayStateRow struct {
-	ID        int32      `gorm:"primaryKey;autoIncrement:false;check:relay_state_id_check,id = 1"`
+	ID        int32      `gorm:"primaryKey;autoIncrement:false"`
 	UpdatedAt *time.Time `gorm:"type:timestamptz;autoUpdateTime:false"`
 }
 
 func (relayStateRow) TableName() string { return "relay_state" }
 
 type relayActivityRow struct {
-	ID          string    `gorm:"type:text;primaryKey"`
+	ID          string    `gorm:"type:text;primaryKey;index:relay_activity_timeline,priority:2;index:relay_activity_status_timeline,priority:3;index:relay_activity_kind_status_timeline,priority:4"`
 	Data        []byte    `gorm:"type:jsonb;not null"`
-	Started     time.Time `gorm:"type:timestamptz;not null;index:relay_activity_started"`
-	Kind        string    `gorm:"type:text;not null"`
+	Started     time.Time `gorm:"type:timestamptz;not null;index:relay_activity_timeline,priority:1,sort:desc;index:relay_activity_status_timeline,priority:2,sort:desc;index:relay_activity_kind_status_timeline,priority:3,sort:desc"`
+	Kind        string    `gorm:"type:text;not null;index:relay_activity_kind_status_timeline,priority:1"`
 	Distance    float64   `gorm:"type:double precision;not null"`
 	Minutes     float64   `gorm:"type:double precision;not null"`
 	RunDistance float64   `gorm:"type:double precision;not null"`
 	RunSeconds  float64   `gorm:"type:double precision;not null"`
-	Deleted     bool      `gorm:"not null;default:false"`
+	Deleted     bool      `gorm:"not null;default:false;index:relay_activity_status_timeline,priority:1;index:relay_activity_kind_status_timeline,priority:2"`
 }
 
 func (relayActivityRow) TableName() string { return "relay_activities" }
 
 type relayOriginalRow struct {
-	ID        string `gorm:"type:text;primaryKey"`
-	ObjectKey string `gorm:"type:text;not null"`
-	Name      string `gorm:"type:text;not null"`
-	Type      string `gorm:"type:text;not null"`
+	ID   string `gorm:"type:text;primaryKey"`
+	Key  string `gorm:"column:object_key;type:text;not null"`
+	Name string `gorm:"type:text;not null"`
+	Type string `gorm:"type:text;not null"`
 }
 
 func (relayOriginalRow) TableName() string { return "relay_originals" }
 
 type relaySourceRow struct {
-	Source     string           `gorm:"type:text;primaryKey"`
-	SourceID   string           `gorm:"type:text;primaryKey"`
-	ActivityID string           `gorm:"type:text;not null"`
+	Source     string           `gorm:"type:text;primaryKey;index:relay_source_activity,priority:2"`
+	SourceID   string           `gorm:"type:text;primaryKey;index:relay_source_activity,priority:3"`
+	ActivityID string           `gorm:"type:text;not null;index:relay_source_activity,priority:1"`
 	OriginalID string           `gorm:"type:text;not null"`
 	Activity   relayActivityRow `gorm:"foreignKey:ActivityID;references:ID;constraint:relay_sources_activity_id_fkey,OnDelete:NO ACTION"`
 	Original   relayOriginalRow `gorm:"foreignKey:OriginalID;references:ID;constraint:relay_sources_original_id_fkey,OnDelete:NO ACTION"`
@@ -63,73 +62,63 @@ type relayPasskeyRow struct {
 
 func (relayPasskeyRow) TableName() string { return "relay_passkeys" }
 
-// relayDatabaseLock identifies relay initialization on a PostgreSQL server.
-const relayDatabaseLock int64 = 0x484152454c4159
+const relayStateID = 1
 
-func openPostgres(ctx context.Context, dsn string) (*sql.DB, error) {
+func openPostgres(ctx context.Context, dsn string) (*gorm.DB, func(), error) {
 	config, err := pgx.ParseConfig(dsn)
 	if err != nil {
-		return nil, errors.New("invalid PostgreSQL connection string in DATABASE_URL")
+		return nil, nil, errors.New("invalid PostgreSQL connection string in DATABASE_URL")
 	}
-	db := stdlib.OpenDB(*config)
-	db.SetMaxOpenConns(10)
-	db.SetConnMaxLifetime(30 * time.Minute)
+	pool := stdlib.OpenDB(*config)
+	pool.SetMaxOpenConns(10)
+	pool.SetConnMaxLifetime(30 * time.Minute)
+	closeDB := func() { _ = pool.Close() }
 
-	if err = db.PingContext(ctx); err != nil {
-		var postgresErr *pgconn.PgError
-		// 3D000 is invalid_catalog_name, returned when the target database is absent.
-		if errors.As(err, &postgresErr) && postgresErr.Code == "3D000" && config.Database != "" && config.Database != "postgres" {
-			err = createPostgresDatabase(ctx, config)
+	db, err := gorm.Open(postgres.New(postgres.Config{Conn: pool}), &gorm.Config{
+		DisableAutomaticPing: true,
+		Logger:               logger.Default.LogMode(logger.Silent),
+	})
+	if err == nil {
+		err = pool.PingContext(ctx)
+	}
+	if err != nil {
+		closeDB()
+		return nil, nil, fmt.Errorf("connect to the provisioned PostgreSQL database: %w", err)
+	}
+	if err := migratePostgres(ctx, db); err != nil {
+		closeDB()
+		return nil, nil, fmt.Errorf("migrate PostgreSQL: %w", err)
+	}
+	return db, closeDB, nil
+}
+
+func lockRelayState(tx *gorm.DB) error {
+	return tx.Select("id").Clauses(clause.Locking{Strength: clause.LockingStrengthUpdate}).
+		Take(&relayStateRow{}, relayStateID).Error
+}
+
+func migratePostgres(ctx context.Context, db *gorm.DB) error {
+	db = db.WithContext(ctx)
+	migrator := db.Migrator()
+	if !migrator.HasTable(&relayStateRow{}) {
+		// A concurrent startup may create the table between the lookup and creation.
+		if err := migrator.CreateTable(&relayStateRow{}); err != nil && !migrator.HasTable(&relayStateRow{}) {
+			return err
 		}
 	}
-	if err == nil {
-		err = migratePostgres(ctx, db)
-	}
-	if err != nil {
-		_ = db.Close()
-		return nil, fmt.Errorf("initialize PostgreSQL: %w", err)
-	}
-	return db, nil
-}
-
-func createPostgresDatabase(ctx context.Context, config *pgx.ConnConfig) error {
-	maintenance := config.Copy()
-	maintenance.Database = "postgres"
-	conn, err := pgx.ConnectConfig(ctx, maintenance)
-	if err != nil {
-		return fmt.Errorf("connect to the PostgreSQL maintenance database: %w", err)
-	}
-	defer conn.Close(ctx)
-
-	// CREATE DATABASE must run outside a transaction, on the session holding the lock.
-	if _, err := conn.Exec(ctx, "SELECT pg_advisory_lock($1)", relayDatabaseLock); err != nil {
+	if err := db.Clauses(clause.OnConflict{DoNothing: true}).Create(&relayStateRow{ID: relayStateID}).Error; err != nil {
 		return err
 	}
-	var exists bool
-	if err := conn.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM pg_database WHERE datname=$1)", config.Database).Scan(&exists); err != nil {
-		return err
-	}
-	if exists {
-		return nil
-	}
-	if _, err := conn.Exec(ctx, "CREATE DATABASE "+pgx.Identifier{config.Database}.Sanitize()); err != nil {
-		return fmt.Errorf("create database %q: %w", config.Database, err)
-	}
-	return nil
-}
-
-func migratePostgres(ctx context.Context, db *sql.DB) error {
-	orm, err := gorm.Open(postgres.New(postgres.Config{Conn: db}), &gorm.Config{DisableAutomaticPing: true})
-	if err != nil {
-		return err
-	}
-	return orm.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		if err := tx.Exec("SELECT pg_advisory_xact_lock(?)", relayDatabaseLock).Error; err != nil {
+	return db.Transaction(func(tx *gorm.DB) error {
+		if err := lockRelayState(tx); err != nil {
 			return err
 		}
 		if err := tx.AutoMigrate(&relayStateRow{}, &relayActivityRow{}, &relayOriginalRow{}, &relaySourceRow{}, &relayPasskeyRow{}); err != nil {
 			return err
 		}
-		return tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&relayStateRow{ID: 1}).Error
+		if tx.Migrator().HasIndex(&relayActivityRow{}, "relay_activity_started") {
+			return tx.Migrator().DropIndex(&relayActivityRow{}, "relay_activity_started")
+		}
+		return nil
 	})
 }

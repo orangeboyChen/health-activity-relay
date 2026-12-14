@@ -84,11 +84,10 @@ func NewManaged(ctx context.Context, config Config, c ManagementConfig, logger *
 	logger.Info("opening activity database")
 	startup, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	db, err := openPostgres(startup, c.DatabaseURL)
+	db, closeDB, err := openPostgres(startup, c.DatabaseURL)
 	if err != nil {
 		return nil, nil, err
 	}
-	closeDB := func() { _ = db.Close() }
 	s := postgresStore{db: db, archive: objects}
 	admin, err := newAdmin(s, c, logger)
 	if err == nil && c.ImportLegacy {

@@ -2,6 +2,7 @@ package relay
 
 import (
 	"bytes"
+	"cmp"
 	"compress/gzip"
 	"context"
 	"crypto/sha256"
@@ -13,8 +14,12 @@ import (
 	"io"
 	"math"
 	"path"
+	"slices"
 	"strings"
 	"time"
+
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 var errNotFound = errors.New("activity or original file not found")
@@ -26,21 +31,14 @@ type objectArchive interface {
 }
 
 type postgresStore struct {
-	db      *sql.DB
+	db      *gorm.DB
 	archive objectArchive
 }
 
-type archivedFile struct {
-	ID   string
-	Key  string
-	Name string
-	Type string
-}
-
-func archiveName(file original) archivedFile {
+func archiveName(file original) relayOriginalRow {
 	sum := sha256.Sum256(file.Data)
 	id := hex.EncodeToString(sum[:])
-	return archivedFile{ID: id, Key: file.Type + "/" + id + ".gz", Name: saneName(file.Name, file.Type), Type: file.Type}
+	return relayOriginalRow{ID: id, Key: file.Type + "/" + id + ".gz", Name: saneName(file.Name, file.Type), Type: file.Type}
 }
 
 func saneName(name, extension string) string {
@@ -57,14 +55,14 @@ func saneName(name, extension string) string {
 	return name
 }
 
-func (s postgresStore) storeOriginal(ctx context.Context, file original) (archivedFile, error) {
+func (s postgresStore) storeOriginal(ctx context.Context, file original) (relayOriginalRow, error) {
 	object := archiveName(file)
-	var known bool
-	if err := s.db.QueryRowContext(ctx, "SELECT EXISTS (SELECT 1 FROM relay_originals WHERE id=$1)", object.ID).Scan(&known); err != nil {
-		return object, err
-	}
-	if known {
+	result := s.db.WithContext(ctx).Select("id").Take(&relayOriginalRow{}, clause.Eq{Column: "id", Value: object.ID})
+	if result.Error == nil {
 		return object, nil
+	}
+	if !errors.Is(result.Error, gorm.ErrRecordNotFound) {
+		return object, result.Error
 	}
 	var buf bytes.Buffer
 	z := gzip.NewWriter(&buf)
@@ -89,16 +87,38 @@ func (s postgresStore) ingestBody(ctx context.Context, body []byte) error {
 	return s.importFiles(ctx, "health", []importFile{file}, nil)
 }
 
+func activityOrder() clause.OrderBy {
+	return clause.OrderBy{Columns: []clause.OrderByColumn{
+		{Column: clause.Column{Name: "started"}, Desc: true},
+		{Column: clause.Column{Name: "id"}},
+	}}
+}
+
 func (s postgresStore) loadFeed(ctx context.Context) ([]byte, error) {
-	var data []byte
-	err := s.db.QueryRowContext(ctx, `SELECT jsonb_build_object('updatedAt', updated_at,
-		'activities', COALESCE((SELECT jsonb_agg(data ORDER BY started DESC,id) FROM relay_activities WHERE NOT deleted),'[]'::jsonb))
-		FROM relay_state WHERE id=1`).Scan(&data)
-	return data, err
+	var state relayStateRow
+	var rows []relayActivityRow
+	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := tx.Take(&state, relayStateID).Error; err != nil {
+			return err
+		}
+		return tx.Select("data").Where(clause.Eq{Column: "deleted", Value: false}).
+			Clauses(activityOrder()).Find(&rows).Error
+	}, &sql.TxOptions{ReadOnly: true, Isolation: sql.LevelRepeatableRead})
+	if err != nil {
+		return nil, err
+	}
+	items := make([]json.RawMessage, len(rows))
+	for i, row := range rows {
+		items[i] = row.Data
+	}
+	return json.Marshal(struct {
+		UpdatedAt  *time.Time        `json:"updatedAt"`
+		Activities []json.RawMessage `json:"activities"`
+	}{state.UpdatedAt, items})
 }
 
 func (s postgresStore) importFiles(ctx context.Context, source string, files []importFile, merges map[string]string) error {
-	objects := make([]archivedFile, 0, len(files))
+	objects := make([]relayOriginalRow, 0, len(files))
 	for _, file := range files {
 		object, err := s.storeOriginal(ctx, file.original)
 		if err != nil {
@@ -106,20 +126,18 @@ func (s postgresStore) importFiles(ctx context.Context, source string, files []i
 		}
 		objects = append(objects, object)
 	}
-	return s.write(ctx, func(tx *sql.Tx) (bool, error) {
+	return s.write(ctx, func(tx *gorm.DB) (bool, error) {
 		changed := false
 		for index, file := range files {
-			object := objects[index]
-			result, err := tx.ExecContext(ctx, `INSERT INTO relay_originals(id,object_key,name,type)
-				VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING`, object.ID, object.Key, object.Name, object.Type)
-			if err != nil {
-				return false, err
+			result := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&objects[index])
+			if result.Error != nil {
+				return false, result.Error
 			}
-			if n, _ := result.RowsAffected(); n == 0 {
+			if result.RowsAffected == 0 {
 				continue
 			}
 			for _, item := range file.Workouts {
-				updated, err := applyImport(ctx, tx, source, object.ID, item, merges[item.Key])
+				updated, err := applyImport(tx, source, objects[index].ID, item, merges[item.Key])
 				if err != nil {
 					return false, err
 				}
@@ -130,102 +148,98 @@ func (s postgresStore) importFiles(ctx context.Context, source string, files []i
 	})
 }
 
-func (s postgresStore) write(ctx context.Context, change func(*sql.Tx) (bool, error)) error {
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	if _, err := tx.ExecContext(ctx, "SELECT id FROM relay_state WHERE id=1 FOR UPDATE"); err != nil {
-		return err
-	}
-	changed, err := change(tx)
-	if err != nil {
-		return err
-	}
-	if changed {
-		if _, err = tx.ExecContext(ctx, "UPDATE relay_state SET updated_at=clock_timestamp() WHERE id=1"); err != nil {
+func (s postgresStore) write(ctx context.Context, change func(*gorm.DB) (bool, error)) error {
+	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := lockRelayState(tx); err != nil {
 			return err
 		}
-	}
-	return tx.Commit()
+		changed, err := change(tx)
+		if err != nil || !changed {
+			return err
+		}
+		return tx.Model(&relayStateRow{ID: relayStateID}).Update("updated_at", time.Now().UTC()).Error
+	})
 }
 
-func applyImport(ctx context.Context, tx *sql.Tx, source, object string, entry incoming, target string) (bool, error) {
+func applyImport(tx *gorm.DB, source, object string, entry incoming, target string) (bool, error) {
 	item := entry.Item
-	var mapped string
-	err := tx.QueryRowContext(ctx, "SELECT activity_id FROM relay_sources WHERE source=$1 AND source_id=$2", source, entry.Key).Scan(&mapped)
+	var link relaySourceRow
+	err := tx.Select("activity_id").Where(&relaySourceRow{Source: source, SourceID: entry.Key}).Take(&link).Error
 	switch {
 	case err == nil:
 		if source == "tcx" {
 			return false, nil
 		}
-		item.ID = mapped
-		target = ""
-	case !errors.Is(err, sql.ErrNoRows):
+		item.ID, target = link.ActivityID, ""
+	case !errors.Is(err, gorm.ErrRecordNotFound):
 		return false, err
 	}
 	changed := false
 	if target != "" {
-		eligible, err := eligibleMerge(ctx, tx, item, target)
+		var match relayActivityRow
+		err := mergeCandidates(tx, item).Select("id").Take(&match, clause.Eq{Column: "id", Value: target}).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return false, errMergeConflict
+		}
 		if err != nil {
 			return false, err
-		}
-		if !eligible {
-			return false, errMergeConflict
 		}
 		item.ID = target
 	} else {
-		var err error
-		changed, err = upsertActivity(ctx, tx, item)
+		changed, err = upsertActivity(tx, item)
 		if err != nil {
 			return false, err
 		}
 	}
-	_, err = tx.ExecContext(ctx, `INSERT INTO relay_sources(source,source_id,activity_id,original_id) VALUES($1,$2,$3,$4)
-		ON CONFLICT(source,source_id) DO UPDATE SET original_id=EXCLUDED.original_id`, source, entry.Key, item.ID, object)
+	link = relaySourceRow{Source: source, SourceID: entry.Key, ActivityID: item.ID, OriginalID: object}
+	err = tx.Omit(clause.Associations).Clauses(clause.OnConflict{
+		Columns:   []clause.Column{{Name: "source"}, {Name: "source_id"}},
+		DoUpdates: clause.AssignmentColumns([]string{"original_id"}),
+	}).Create(&link).Error
 	return changed, err
 }
 
-func upsertActivity(ctx context.Context, tx *sql.Tx, item activity) (bool, error) {
-	var before activity
-	var data []byte
-	var deleted bool
-	err := tx.QueryRowContext(ctx, "SELECT data,run_distance,run_seconds,deleted FROM relay_activities WHERE id=$1", item.ID).
-		Scan(&data, &before.runSource.distanceKM, &before.runSource.durationSeconds, &deleted)
+func upsertActivity(tx *gorm.DB, item activity) (bool, error) {
+	var existing relayActivityRow
+	current := map[string]activity{}
+	err := tx.Select("data", "run_distance", "run_seconds", "deleted").
+		Take(&existing, clause.Eq{Column: "id", Value: item.ID}).Error
 	if err == nil {
-		if err := json.Unmarshal(data, &before); err != nil {
+		var before activity
+		if err := json.Unmarshal(existing.Data, &before); err != nil {
 			return false, err
 		}
-	} else if !errors.Is(err, sql.ErrNoRows) {
-		return false, err
-	}
-	current := map[string]activity{}
-	if len(data) > 0 {
+		before.runSource.distanceKM = existing.RunDistance
+		before.runSource.durationSeconds = existing.RunSeconds
 		current[item.ID] = before
+	} else if !errors.Is(err, gorm.ErrRecordNotFound) {
+		return false, err
 	}
 	updates, changed := changedActivities(current, []activity{item})
 	if len(updates) == 0 {
 		return false, nil
 	}
 	item = updates[item.ID]
-	data, err = json.Marshal(item)
+	data, err := json.Marshal(item)
 	if err != nil {
 		return false, err
 	}
-	_, err = tx.ExecContext(ctx, `INSERT INTO relay_activities(id,data,started,kind,distance,minutes,run_distance,run_seconds)
-		VALUES($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT (id) DO UPDATE SET data=EXCLUDED.data,
-		started=EXCLUDED.started,kind=EXCLUDED.kind,distance=EXCLUDED.distance,minutes=EXCLUDED.minutes,
-		run_distance=EXCLUDED.run_distance,run_seconds=EXCLUDED.run_seconds`, item.ID, data, item.Date, item.Kind,
-		item.DistanceKM, item.DurationMinutes, item.runSource.distanceKM, item.runSource.durationSeconds)
-	return changed && !deleted, err
+	row := relayActivityRow{
+		ID: item.ID, Data: data, Started: item.Date, Kind: item.Kind, Distance: item.DistanceKM,
+		Minutes: item.DurationMinutes, RunDistance: item.runSource.distanceKM, RunSeconds: item.runSource.durationSeconds,
+	}
+	err = tx.Clauses(clause.OnConflict{
+		Columns:   []clause.Column{{Name: "id"}},
+		DoUpdates: clause.AssignmentColumns([]string{"data", "started", "kind", "distance", "minutes", "run_distance", "run_seconds"}),
+	}).Create(&row).Error
+	return changed && !existing.Deleted, err
 }
 
 type candidate struct {
 	ID       string    `json:"id"`
-	Date     time.Time `json:"date"`
+	Date     time.Time `json:"date" gorm:"column:started"`
 	Distance float64   `json:"distanceKm"`
-	Minutes  float64   `json:"durationMinutes"`
+	Minutes  float64   `json:"minutes"`
 }
 
 type previewItem struct {
@@ -237,6 +251,7 @@ type previewItem struct {
 }
 
 func (s postgresStore) preview(ctx context.Context, files []importFile) ([]previewItem, error) {
+	db := s.db.WithContext(ctx)
 	out := []previewItem{}
 	seen := make(map[string]bool)
 	for _, file := range files {
@@ -245,27 +260,26 @@ func (s postgresStore) preview(ctx context.Context, files []importFile) ([]previ
 			item.Route = nil
 			preview := previewItem{Key: entry.Key, Name: file.Name, Item: item, Duplicate: seen[entry.Key]}
 			if !preview.Duplicate {
-				if err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM relay_sources WHERE source='tcx' AND source_id=$1)`, entry.Key).Scan(&preview.Duplicate); err != nil {
+				err := db.Select("source_id").Where(&relaySourceRow{Source: "tcx", SourceID: entry.Key}).Take(&relaySourceRow{}).Error
+				if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
 					return nil, err
 				}
+				preview.Duplicate = err == nil
 			}
 			seen[entry.Key] = true
 			if !preview.Duplicate {
-				rows, err := s.db.QueryContext(ctx, "SELECT id,started,distance,minutes FROM relay_activities WHERE "+mergeFilter+" ORDER BY abs(extract(epoch from started-$2::timestamptz)) LIMIT 5", mergeArguments(item)...)
-				if err != nil {
+				if err := mergeCandidates(db, item).Select("id", "started", "distance", "minutes").Find(&preview.Matches).Error; err != nil {
 					return nil, err
 				}
-				for rows.Next() {
-					var result candidate
-					if err := rows.Scan(&result.ID, &result.Date, &result.Distance, &result.Minutes); err != nil {
-						rows.Close()
-						return nil, err
+				slices.SortFunc(preview.Matches, func(a, b candidate) int {
+					if n := cmp.Compare(a.Date.Sub(item.Date).Abs(), b.Date.Sub(item.Date).Abs()); n != 0 {
+						return n
 					}
-					preview.Matches = append(preview.Matches, result)
-				}
-				rows.Close()
-				if err := rows.Err(); err != nil {
-					return nil, err
+					return cmp.Compare(a.ID, b.ID)
+				})
+				preview.Matches = preview.Matches[:min(5, len(preview.Matches))]
+				if len(preview.Matches) == 0 {
+					preview.Matches = nil
 				}
 			}
 			out = append(out, preview)
@@ -274,40 +288,40 @@ func (s postgresStore) preview(ctx context.Context, files []importFile) ([]previ
 	return out, nil
 }
 
-const mergeFilter = `NOT deleted AND kind=$1 AND started BETWEEN $2::timestamptz - interval '5 minutes' AND $2::timestamptz + interval '5 minutes'
-	AND abs(distance-$3)<=$4 AND abs(minutes-$5)<=$6`
-
-func mergeArguments(item activity) []any {
-	return []any{item.Kind, item.Date, item.DistanceKM, math.Max(0.2, item.DistanceKM*0.1), item.DurationMinutes, math.Max(2, item.DurationMinutes*0.1)}
-}
-
-func eligibleMerge(ctx context.Context, tx *sql.Tx, item activity, target string) (bool, error) {
-	var eligible bool
-	err := tx.QueryRowContext(ctx, "SELECT EXISTS (SELECT 1 FROM relay_activities WHERE "+mergeFilter+" AND id=$7)",
-		append(mergeArguments(item), target)...).Scan(&eligible)
-	return eligible, err
+func mergeCandidates(db *gorm.DB, item activity) *gorm.DB {
+	distance := math.Max(0.2, item.DistanceKM*0.1)
+	minutes := math.Max(2, item.DurationMinutes*0.1)
+	return db.Model(&relayActivityRow{}).Where(
+		clause.Eq{Column: "deleted", Value: false},
+		clause.Eq{Column: "kind", Value: item.Kind},
+		clause.Gte{Column: "started", Value: item.Date.Add(-5 * time.Minute)},
+		clause.Lte{Column: "started", Value: item.Date.Add(5 * time.Minute)},
+		clause.Gte{Column: "distance", Value: item.DistanceKM - distance},
+		clause.Lte{Column: "distance", Value: item.DistanceKM + distance},
+		clause.Gte{Column: "minutes", Value: item.DurationMinutes - minutes},
+		clause.Lte{Column: "minutes", Value: item.DurationMinutes + minutes},
+	)
 }
 
 func (s postgresStore) setDeleted(ctx context.Context, id string, deleted bool) error {
-	return s.write(ctx, func(tx *sql.Tx) (bool, error) {
-		var current bool
-		err := tx.QueryRowContext(ctx, "SELECT deleted FROM relay_activities WHERE id=$1", id).Scan(&current)
-		if errors.Is(err, sql.ErrNoRows) {
+	return s.write(ctx, func(tx *gorm.DB) (bool, error) {
+		var row relayActivityRow
+		err := tx.Select("deleted").Take(&row, clause.Eq{Column: "id", Value: id}).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return false, errNotFound
 		}
-		if err != nil || current == deleted {
+		if err != nil || row.Deleted == deleted {
 			return false, err
 		}
-		_, err = tx.ExecContext(ctx, "UPDATE relay_activities SET deleted=$2 WHERE id=$1", id, deleted)
+		err = tx.Model(&relayActivityRow{ID: id}).Update("deleted", deleted).Error
 		return err == nil, err
 	})
 }
 
-func (s postgresStore) download(ctx context.Context, id string) (archivedFile, io.ReadCloser, error) {
-	var file archivedFile
-	err := s.db.QueryRowContext(ctx, "SELECT id,object_key,name,type FROM relay_originals WHERE id=$1", id).
-		Scan(&file.ID, &file.Key, &file.Name, &file.Type)
-	if errors.Is(err, sql.ErrNoRows) {
+func (s postgresStore) download(ctx context.Context, id string) (relayOriginalRow, io.ReadCloser, error) {
+	var file relayOriginalRow
+	err := s.db.WithContext(ctx).Take(&file, clause.Eq{Column: "id", Value: id}).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return file, nil, errNotFound
 	}
 	if err != nil {

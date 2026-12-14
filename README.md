@@ -47,13 +47,10 @@ Copy `.env.example` to `.env` and fill in the values for your deployment. The ap
 | `MAX_TCX_BYTES` | Maximum multipart upload size and total decompressed TCX bytes. Defaults to 64 MiB. |
 | `IMPORT_LEGACY_UPLOADS` | Set to `true` to import the old `DATA_DIR/uploads` archive in journal order at startup. |
 
-GORM creates or updates the relay tables at startup. The database role must own
-the relay schema objects and have permission to create tables in the selected
-schema. If the database itself is missing, the relay connects to the
-`postgres` maintenance database and creates it with the same role. This
-requires `CREATEDB` and access to `postgres`. On a shared PostgreSQL server, you
-can provision the database and its owner ahead of time with an administrator
-account and run the relay with an application role that has no `CREATEDB`.
+Provision the PostgreSQL database and its owner before deployment. GORM creates
+or updates the relay tables and indexes at startup. The database role needs
+permission to create tables and own the relay schema objects. Keep that role
+scoped to the relay database.
 
 Open `/admin/` and use the setup token to create the first passkey. For a loopback-only trial, set `ADMIN_OPEN_SETUP=true` and use **Add a passkey** when you want to protect the page. The first registration closes open setup and disables the setup token. Use **Sign in with a passkey** on subsequent visits. The browser opens the passkey picker directly. Choose the production RP ID before enrolling. Changing it requires enrolling a credential for the new RP ID. Run one replica for browser sessions, which expire after twelve hours and end when the service restarts.
 
@@ -127,7 +124,11 @@ go test -race -covermode=atomic -coverpkg=./... -coverprofile=coverage.out ./...
 ./scripts/check-coverage.sh coverage.out
 ```
 
-Set TEST_DATABASE_URL to a disposable PostgreSQL database and TEST_S3_ENDPOINT to a disposable RustFS service with the relay-test / relay-test-secret test credentials to run the same integration and coverage checks locally. Tests create and remove their own schema and bucket.
+Set `TEST_DATABASE_URL` to a disposable PostgreSQL instance and use a role that
+can create test databases. Install the PostgreSQL `createdb` and `dropdb` client
+commands. Set `TEST_S3_ENDPOINT` to a disposable RustFS service with the
+`relay-test` / `relay-test-secret` test credentials. Tests create and remove
+their own databases and buckets.
 
 CI checks formatting, vet, race detection, and overall statement coverage of at least 90%. It also builds and smoke-tests the image on native Linux AMD64 and ARM64 runners.
 

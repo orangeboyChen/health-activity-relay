@@ -27,6 +27,12 @@ jobs:
       - uses: actions/setup-go@v7.1.0
         with:
           go-version-file: go.mod
+      - name: Ensure PostgreSQL client tools are installed
+        run: |
+          if ! command -v createdb || ! command -v dropdb; then
+            sudo apt-get update
+            sudo apt-get install -y postgresql-client
+          fi
       - name: Start temporary RustFS
         run: |
           docker run -d --rm --name relay-test-s3 -p 127.0.0.1:9000:9000 \

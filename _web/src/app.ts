@@ -244,10 +244,7 @@ function saveFilters() {
 function restoreFilters() {
   const query = new URLSearchParams(location.search);
   const status = query.get("status");
-  if (
-    status !== null &&
-    ["active", "hidden", "deleted", "all"].includes(status)
-  )
+  if (status !== null && ["active", "hidden", "all"].includes(status))
     ui.filter.value = status;
   const source = query.get("source");
   if (source !== null && sourceLabels.has(source))
@@ -300,10 +297,10 @@ async function deleteActivities(ids: string[]) {
   const count = ids.length;
   const prompt =
     count === 1
-      ? "Delete this activity? You can restore it from Deleted."
-      : "Delete " +
+      ? "Permanently delete this activity and its source links?"
+      : "Permanently delete " +
         whole.format(count) +
-        " selected activities? You can restore them from Deleted.";
+        " selected activities and their source links?";
   if (!window.confirm(prompt)) return;
   deletingActivities = true;
   updateSelection();
@@ -429,7 +426,6 @@ function renderActivities(page: ActivityPage) {
     ui.kindFilter.value || ui.yearFilter.value || ui.sourceFilter.value;
   ui.empty.hidden = visible.length > 0;
   const emptyStatus: Record<string, string> = {
-    deleted: "No deleted activities.",
     hidden: "No hidden activities.",
   };
   ui.empty.textContent = filtered
@@ -482,17 +478,11 @@ function renderActivities(page: ActivityPage) {
       const actions = node("div");
       actions.className = "actions activity-actions";
       const path = "activities/" + encodeURIComponent(item.id);
-      const state = node(
-        "button",
-        item.deleted ? "Restore" : item.hidden ? "Show" : "Hide",
-      );
+      const state = node("button", item.hidden ? "Show" : "Hide");
       state.onclick = action(state, async () => {
-        const command = item.deleted
-          ? "restore"
-          : item.hidden
-            ? "show"
-            : "hide";
-        await send(path + "/" + command, { method: "POST" });
+        await send(path + (item.hidden ? "/show" : "/hide"), {
+          method: "POST",
+        });
         await loadActivities();
       });
       actions.append(state);

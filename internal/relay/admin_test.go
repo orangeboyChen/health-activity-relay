@@ -302,16 +302,12 @@ func TestManagedActivityLifecycle(t *testing.T) {
 	assertFeedIDs(t, h, config.ReadToken, "smoke-run-001")
 
 	check(do("DELETE", "/admin/api/activities/smoke-run-001", "", nil, "", adminOrigin, session), 204, "")
-	check(do("GET", "/admin/api/activities?source=tcx&status=deleted", "", nil, "", "", session), 200, `"total":1`)
-	check(request(h, "POST", "/ingest", config.IngestToken, "application/json", bytes.NewReader(append([]byte(" "), readFixture(t)...))), 204, "")
-	feed := export(t, h)
-	if bytes.Contains(feed, []byte("smoke-run-001")) {
-		t.Fatal("automatic reimport resurrected a deleted activity")
-	}
-	check(do("POST", "/admin/api/activities/smoke-run-001/restore", "", nil, "", adminOrigin, session), 204, "")
-	if !bytes.Contains(export(t, h), []byte("smoke-run-001")) {
-		t.Fatal("restored activity missing")
-	}
+	check(do("GET", "/admin/api/activities?source=tcx&status=all", "", nil, "", "", session), 200, `"total":1`)
+	check(do("GET", "/admin/api/files/"+jsonID, "", nil, "", "", session), 404, "not found")
+	check(do("GET", "/admin/api/files/"+tcxID, "", nil, "", "", session), 404, "not found")
+	check(post("import/preview", "joyrun.zip", z, ""), 200, `"duplicate":false`)
+	check(request(h, "POST", "/ingest", config.IngestToken, "application/json", bytes.NewReader(readFixture(t))), 204, "")
+	assertFeedIDs(t, h, config.ReadToken, "smoke-run-001")
 	check(request(h, "POST", "/ingest", config.IngestToken, "application/json", strings.NewReader(`{"other":[]}`)), 400, "Workouts")
 	check(request(h, "POST", "/ingest", config.IngestToken, "application/json", strings.NewReader(`{"workouts":[]}`)), 204, "")
 
@@ -367,6 +363,14 @@ func TestManagementConfiguration(t *testing.T) {
 }
 
 type unavailableArchive struct{ corrupted bool }
+
+func (a unavailableArchive) exists(context.Context, string) (bool, error) {
+	return false, errors.New("archive unavailable")
+}
+
+func (a unavailableArchive) remove(context.Context, string) error {
+	return errors.New("archive unavailable")
+}
 
 func (a unavailableArchive) put(context.Context, string, []byte) error {
 	return errors.New("archive unavailable")

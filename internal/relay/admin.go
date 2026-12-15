@@ -71,10 +71,11 @@ func (a *adminService) mount(root *http.ServeMux) {
 	sub.HandleFunc("POST /admin/api/import/preview", a.requireAdmin(a.upload(false)))
 	sub.HandleFunc("POST /admin/api/import", a.requireAdmin(a.upload(true)))
 	sub.HandleFunc("GET /admin/api/import/{id}", a.requireAdmin(a.importStatus))
-	sub.HandleFunc("DELETE /admin/api/activities/{id}", a.requireAdmin(a.updateActivity(deletedFlag, true)))
-	sub.HandleFunc("POST /admin/api/activities/{id}/restore", a.requireAdmin(a.updateActivity(deletedFlag, false)))
-	sub.HandleFunc("POST /admin/api/activities/{id}/hide", a.requireAdmin(a.updateActivity(hiddenFlag, true)))
-	sub.HandleFunc("POST /admin/api/activities/{id}/show", a.requireAdmin(a.updateActivity(hiddenFlag, false)))
+	sub.HandleFunc("DELETE /admin/api/activities/{id}", a.requireAdmin(func(w http.ResponseWriter, r *http.Request) {
+		a.deleteActivities(w, r, []string{r.PathValue("id")})
+	}))
+	sub.HandleFunc("POST /admin/api/activities/{id}/hide", a.requireAdmin(a.updateVisibility(true)))
+	sub.HandleFunc("POST /admin/api/activities/{id}/show", a.requireAdmin(a.updateVisibility(false)))
 	sub.HandleFunc("PATCH /admin/api/activities/{id}/kind", a.requireAdmin(a.updateKind))
 	sub.HandleFunc("POST /admin/api/activities/bulk-delete", a.requireAdmin(a.bulkDelete))
 	sub.HandleFunc("GET /admin/api/files/{id}", a.requireAdmin(a.file))
@@ -188,9 +189,15 @@ func (a *adminService) activityRoute(w http.ResponseWriter, r *http.Request) {
 		Zone     string                     `json:"timeZone"`
 	}{item, a.zone.String()})
 }
-func (a *adminService) updateActivity(flag activityFlag, value bool) http.HandlerFunc {
+func (a *adminService) updateVisibility(hidden bool) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		a.applyActivityFlag(w, r, []string{r.PathValue("id")}, flag, value)
+		started := time.Now()
+		if err := a.store.setActivityHidden(r.Context(), r.PathValue("id"), hidden); err != nil {
+			a.failed(w, err)
+			return
+		}
+		a.logger.InfoContext(r.Context(), "activity visibility updated", "hidden", hidden, "elapsed", time.Since(started))
+		w.WriteHeader(http.StatusNoContent)
 	}
 }
 
@@ -223,18 +230,16 @@ func (a *adminService) bulkDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	slices.Sort(batch.IDs)
-	a.applyActivityFlag(w, r, slices.Compact(batch.IDs), deletedFlag, true)
+	a.deleteActivities(w, r, slices.Compact(batch.IDs))
 }
 
-func (a *adminService) applyActivityFlag(w http.ResponseWriter, r *http.Request, ids []string, flag activityFlag, value bool) {
+func (a *adminService) deleteActivities(w http.ResponseWriter, r *http.Request, ids []string) {
 	started := time.Now()
-	changed, err := a.store.setActivityFlag(r.Context(), ids, flag, value)
-	if err != nil {
+	if err := a.store.deleteActivities(r.Context(), ids); err != nil {
 		a.failed(w, err)
 		return
 	}
-	a.logger.InfoContext(r.Context(), "activity state updated",
-		"flag", string(flag), "value", value, "requested", len(ids), "changed", changed, "elapsed", time.Since(started))
+	a.logger.InfoContext(r.Context(), "activities permanently deleted", "count", len(ids), "elapsed", time.Since(started))
 	w.WriteHeader(http.StatusNoContent)
 }
 

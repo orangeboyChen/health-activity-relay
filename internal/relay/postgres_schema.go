@@ -53,11 +53,18 @@ type relayOriginalRow struct {
 
 func (relayOriginalRow) TableName() string { return "relay_originals" }
 
+// relayOriginalReplay keeps a checksum after an unreferenced upload is removed.
+type relayOriginalReplay struct {
+	ID string `gorm:"type:text;primaryKey"`
+}
+
+func (relayOriginalReplay) TableName() string { return "relay_original_replays" }
+
 type relaySourceRow struct {
 	Source     string           `gorm:"type:text;primaryKey;index:relay_source_activity,priority:2;index:relay_source_filter,priority:1"`
 	SourceID   string           `gorm:"type:text;primaryKey;index:relay_source_activity,priority:3"`
 	ActivityID string           `gorm:"type:text;not null;index:relay_source_activity,priority:1;index:relay_source_filter,priority:2"`
-	OriginalID string           `gorm:"type:text;not null"`
+	OriginalID string           `gorm:"type:text;not null;index"`
 	Activity   relayActivityRow `gorm:"foreignKey:ActivityID;references:ID;constraint:relay_sources_activity_id_fkey,OnDelete:NO ACTION"`
 	Original   relayOriginalRow `gorm:"foreignKey:OriginalID;references:ID;constraint:relay_sources_original_id_fkey,OnDelete:NO ACTION"`
 }
@@ -122,7 +129,7 @@ func migratePostgres(ctx context.Context, db *gorm.DB) error {
 		if err := lockRelayState(tx); err != nil {
 			return err
 		}
-		if err := tx.AutoMigrate(&relayStateRow{}, &relayActivityRow{}, &relayOriginalRow{}, &relaySourceRow{}, &relayPasskeyRow{}, &relayImportJob{}); err != nil {
+		if err := tx.AutoMigrate(&relayStateRow{}, &relayActivityRow{}, &relayOriginalRow{}, &relaySourceRow{}, &relayPasskeyRow{}, &relayImportJob{}, &relayArchiveDeletion{}, &relayOriginalReplay{}); err != nil {
 			return err
 		}
 		if tx.Migrator().HasIndex(&relayActivityRow{}, "relay_activity_started") {

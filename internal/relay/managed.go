@@ -94,6 +94,9 @@ func newManaged(ctx context.Context, config Config, c ManagementConfig, logger *
 	}
 	s := postgresStore{db: db, archive: objects}
 	admin, err := newAdmin(s, c, logger)
+	if err == nil {
+		err = s.purgeDeletedActivities(startup)
+	}
 	if err == nil && c.ImportLegacy {
 		err = s.importLegacy(ctx, config.DataDir)
 	}
@@ -108,7 +111,14 @@ func newManaged(ctx context.Context, config Config, c ManagementConfig, logger *
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
-			runImportWorker(workerCtx, queue.wake, queue.runOne)
+			runImportWorker(workerCtx, queue.wake, func(ctx context.Context) bool {
+				imported := queue.runOne(ctx)
+				removed, err := s.removeUnusedOriginal(ctx)
+				if err != nil && ctx.Err() == nil {
+					logger.Warn("original archive cleanup will retry", "error", err)
+				}
+				return imported || removed
+			})
 		}()
 		enqueue = queue.enqueue
 		admin.enqueue = enqueue
@@ -179,4 +189,20 @@ func (a s3Archive) put(ctx context.Context, key string, data []byte) error {
 }
 func (a s3Archive) get(ctx context.Context, key string) (io.ReadCloser, error) {
 	return a.client.GetObject(ctx, a.bucket, key, minio.GetObjectOptions{})
+}
+
+func (a s3Archive) exists(ctx context.Context, key string) (bool, error) {
+	_, err := a.client.StatObject(ctx, a.bucket, key, minio.StatObjectOptions{})
+	if minio.ToErrorResponse(err).Code == "NoSuchKey" {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+func (a s3Archive) remove(ctx context.Context, key string) error {
+	err := a.client.RemoveObject(ctx, a.bucket, key, minio.RemoveObjectOptions{})
+	if minio.ToErrorResponse(err).Code == "NoSuchKey" {
+		return nil
+	}
+	return err
 }

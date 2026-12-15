@@ -187,7 +187,7 @@ func (s postgresStore) importFiles(ctx context.Context, source string, files []i
 			}
 			replaying := result.RowsAffected == 0
 			for _, item := range file.Workouts {
-				updated, err := applyImport(tx, source, objects[index].ID, item, merges[item.Key], replaying)
+				updated, err := applyImport(tx, item.sourceOr(source), objects[index].ID, item, merges[item.Key], replaying)
 				if err != nil {
 					return false, err
 				}
@@ -219,7 +219,7 @@ func applyImport(tx *gorm.DB, source, object string, entry incoming, target stri
 	case err == nil:
 		// A replay can backfill newly supported activities without overwriting
 		// an existing activity with measurements from an older upload.
-		if replaying || source == "tcx" {
+		if replaying || source == "tcx" || source == "zepp" {
 			return false, nil
 		}
 		if link.ActivityID != item.ID {
@@ -345,7 +345,7 @@ func (s postgresStore) preview(ctx context.Context, files []importFile) ([]previ
 			item.Route = nil
 			preview := previewItem{Key: entry.Key, Name: file.Name, Item: item, Duplicate: seen[entry.Key]}
 			if !preview.Duplicate {
-				err := db.Select("source_id").Where(&relaySourceRow{Source: "tcx", SourceID: entry.Key}).Take(&relaySourceRow{}).Error
+				err := db.Select("source_id").Where(&relaySourceRow{Source: entry.sourceOr("tcx"), SourceID: entry.Key}).Take(&relaySourceRow{}).Error
 				if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
 					return nil, err
 				}

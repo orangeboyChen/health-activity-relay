@@ -186,11 +186,18 @@ const activityKinds = new Map(
     volleyball: "Volleyball",
     swim: "Swimming",
     strength: "Strength",
+    workout: "Workout",
     yoga: "Yoga",
     elliptical: "Elliptical",
     stair: "Stair climbing",
   }),
 );
+
+const sourceLabels = new Map([
+  ["health", "Apple Health JSON"],
+  ["zepp", "Zepp Life TCX"],
+  ["tcx", "JoyRun TCX"],
+]);
 
 function selectOptions(
   select: HTMLSelectElement,
@@ -243,7 +250,8 @@ function restoreFilters() {
   )
     ui.filter.value = status;
   const source = query.get("source");
-  if (source === "health" || source === "tcx") ui.sourceFilter.value = source;
+  if (source !== null && sourceLabels.has(source))
+    ui.sourceFilter.value = source;
   const kind = query.get("kind");
   const kindLabel = kind !== null ? activityKinds.get(kind) : undefined;
   if (kind !== null && kindLabel !== undefined) {
@@ -441,10 +449,7 @@ function renderActivities(page: ActivityPage) {
       );
       for (const [id, type] of uniqueFiles) {
         if (sources.childElementCount) sources.append(node("small", " · "));
-        const link = node(
-          "a",
-          type === "tcx" ? "Joyrun TCX" : "Apple Health JSON",
-        );
+        const link = node("a", sourceLabels.get(type) ?? "Original file");
         link.href = "/admin/api/files/" + encodeURIComponent(id);
         sources.append(link);
       }

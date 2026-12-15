@@ -6,6 +6,7 @@ const routePath = location.pathname.match(/^\/admin\/activities\/([^/]+)$/);
 let selected = [];
 let activityPage = 1;
 let pendingList;
+let pendingRoute;
 let deletingActivities = false;
 const activityCheckboxes = new Map();
 const selectedActivityIDs = new Set();
@@ -224,6 +225,39 @@ function activityTypeEditor(item, path) {
   return editor;
 }
 
+function renderPagination(page) {
+  find("pagination").hidden = page.total === 0;
+  if (!page.total) return;
+  const first = (page.page - 1) * page.limit + 1;
+  const last = first + page.items.length - 1;
+  find("page-range").textContent = whole.format(first) + "–" + whole.format(last)
+    + " of " + whole.format(page.total) + " activities";
+  find("previous-page").disabled = page.page <= 1;
+  find("next-page").disabled = page.page >= page.pages;
+  find("page-number").max = page.pages;
+  find("page-number").value = page.page;
+  const visiblePages = [...new Set([1, page.page - 1, page.page, page.page + 1, page.pages])]
+    .filter(number => number >= 1 && number <= page.pages)
+    .sort((a, b) => a - b);
+  const numbers = find("page-numbers");
+  numbers.replaceChildren();
+  for (const [index, number] of visiblePages.entries()) {
+    if (index && number > visiblePages[index - 1] + 1) {
+      const gap = node("span", "…");
+      gap.setAttribute("aria-hidden", "true");
+      numbers.append(gap);
+    }
+    const button = node("button", whole.format(number));
+    button.setAttribute("aria-label", "Page " + whole.format(number));
+    if (number === page.page) {
+      button.setAttribute("aria-current", "page");
+      button.disabled = true;
+    }
+    button.onclick = () => { void navigateActivityPage(number); };
+    numbers.append(button);
+  }
+}
+
 function renderActivities(page) {
   const visible = page.items;
   const filtered = find("kind-filter").value || find("year-filter").value || find("source-filter").value;
@@ -231,15 +265,7 @@ function renderActivities(page) {
   const emptyStatus = { deleted: "No deleted activities.", hidden: "No hidden activities." };
   find("empty").textContent = filtered ? "No activities match these filters."
     : emptyStatus[find("filter").value] ?? "No activities to show.";
-  find("pagination").hidden = page.total === 0;
-  if (page.total) {
-    const first = (page.page - 1) * page.limit + 1;
-    const last = first + visible.length - 1;
-    find("page-range").textContent = whole.format(first) + "–" + whole.format(last)
-      + " of " + whole.format(page.total) + " activities";
-  }
-  find("previous-page").disabled = page.page <= 1;
-  find("next-page").disabled = page.page >= page.pages;
+  renderPagination(page);
   find("activities").replaceChildren(...visible.map((item) => {
     const row = node("article");
     row.className = "row activity-row";
@@ -381,8 +407,16 @@ function drawRoute(route) {
   }
 }
 
-async function loadRoute() {
-  const { activity, timeZone } = await api("activities/" + routePath[1] + "/route");
+async function loadRoute(signal) {
+  let result;
+  try {
+    result = await api("activities/" + routePath[1] + "/route", { signal });
+  } catch (error) {
+    if (signal.aborted) return;
+    throw error;
+  }
+  if (signal.aborted) return;
+  const { activity, timeZone } = result;
   date = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short", timeZone });
   const metrics = [summary(activity), whole.format(activity.durationMinutes) + " min"];
   if (Number.isFinite(activity.ascentMeters)) metrics.push(whole.format(activity.ascentMeters) + " m ascent");
@@ -477,19 +511,26 @@ for (const field of ["filter", "year-filter", "kind-filter", "source-filter"]) {
   };
 }
 for (const [id, delta] of [["previous-page", -1], ["next-page", 1]]) {
-  const button = find(id);
-  button.onclick = async () => {
-    const previous = activityPage;
-    activityPage += delta;
+  find(id).onclick = () => { void navigateActivityPage(activityPage + delta); };
+}
+find("page-jump").onsubmit = (event) => {
+  event.preventDefault();
+  void navigateActivityPage(find("page-number").valueAsNumber);
+};
+
+async function navigateActivityPage(page) {
+  if (!Number.isInteger(page) || page < 1 || page > Number(find("page-number").max) || page === activityPage) return;
+  const previous = activityPage;
+  activityPage = page;
+  saveFilters();
+  try {
+    await loadActivities();
+  } catch (error) {
+    activityPage = previous;
+    find("page-number").value = previous;
     saveFilters();
-    try {
-      await loadActivities();
-    } catch (error) {
-      activityPage = previous;
-      saveFilters();
-      feedback(error.message, true);
-    }
-  };
+    feedback(error.message, true);
+  }
 }
 find("enroll").onsubmit = action(find("enroll").querySelector("button"), () => passkey(true, find("token").value));
 find("login").onclick = action(find("login"), () => passkey(false));
@@ -500,7 +541,11 @@ find("logout").onclick = action(find("logout"), async () => {
 });
 
 async function start() {
+  pendingRoute?.abort();
+  pendingRoute = new AbortController();
+  const signal = pendingRoute.signal;
   const status = await api("status");
+  if (signal.aborted) return;
   find("session").hidden = !status.signedIn;
   find("logout").hidden = !status.enrolled;
   find("workspace").hidden = !status.signedIn;
@@ -515,7 +560,7 @@ async function start() {
     find("route-line").removeAttribute("d");
   }
   if (status.signedIn) {
-    if (routePath) await loadRoute();
+    if (routePath) await loadRoute(signal);
     else await loadActivities();
   }
   else if (!status.enrolled && !status.canBootstrap) feedback("Set an administrator setup token to enroll the first passkey.", true);

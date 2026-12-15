@@ -72,8 +72,14 @@
           <p id="page-range" aria-live="polite"></p>
           <div class="actions">
             <button id="previous-page">Previous</button>
+            <div id="page-numbers" class="page-numbers"></div>
             <button id="next-page">Next</button>
           </div>
+          <form id="page-jump">
+            <label for="page-number">Page</label>
+            <input id="page-number" type="number" inputmode="numeric" min="1" step="1" required>
+            <button type="submit">Go</button>
+          </form>
         </nav>
       </section>
       </div>

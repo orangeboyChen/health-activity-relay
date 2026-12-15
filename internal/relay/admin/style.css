@@ -45,6 +45,11 @@ label { display: inline-flex; align-items: center; flex-wrap: wrap; gap: .45rem;
 .filters, #pagination { display: flex; align-items: center; flex-wrap: wrap; gap: .65rem; }
 #pagination { justify-content: space-between; border-top: 1px solid var(--line); padding-block: .85rem; }
 #page-range { margin: 0; font-variant-numeric: tabular-nums; }
+.page-numbers { display: flex; flex-wrap: wrap; align-items: center; gap: .3rem; }
+.page-numbers button { min-width: 2.55rem; }
+.page-numbers [aria-current="page"] { background: var(--sage); border-color: var(--green); cursor: default; opacity: 1; }
+#page-jump { align-items: center; }
+#page-number { width: 5.25rem; }
 
 .filter-control { display: flex; align-items: center; gap: .35rem; }
 

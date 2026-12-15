@@ -105,12 +105,30 @@ func (item tcxWorkout) classification(source, code string) (kind, title string) 
 	switch source {
 	case "xiaomi":
 		switch code {
-		case "1":
+		case "1", "5":
 			return "run", "Outdoor running"
-		case "2":
+		case "2", "207":
 			return "walk", "Outdoor walking"
-		case "4":
+		case "3":
+			return "treadmill", "Treadmill"
+		case "4", "15":
 			return "hike", "Hiking"
+		case "6", "206":
+			return "ride", "Outdoor cycling"
+		case "7", "324":
+			return "workout", "Indoor cycling"
+		case "9", "10":
+			return "swim", "Swimming"
+		case "11":
+			return "elliptical", "Elliptical"
+		case "12":
+			return "yoga", "Yoga"
+		case "301", "302":
+			return "stair", "Stair climbing"
+		case "303", "308":
+			return "strength", "Strength training"
+		case "333":
+			return "indoor_walk", "Indoor walking"
 		}
 		if kind == "" {
 			return "workout", "Xiaomi workout"

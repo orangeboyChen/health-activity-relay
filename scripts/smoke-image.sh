@@ -39,7 +39,7 @@ start
 for _ in {1..30}; do
   if curl --silent --show-error --fail --max-time 15 "$url/activities.json" \
     -H "Authorization: Bearer $read_token" |
-    jq -e '.updatedAt and (.activities | length == 1 and .[0].id == "smoke-run-001" and (.[0].route | length == 2))'; then
+    jq -e '(.activities | length == 1 and (.[0].id | test("^activity-[0-9a-f]{32}$")) and .[0].date == "2026-03-04" and .[0].dayOrder == 1 and (.[0].route | length == 2))'; then
     exit 0
   fi
   sleep 1

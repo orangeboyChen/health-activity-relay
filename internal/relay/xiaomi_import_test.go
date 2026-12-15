@@ -75,7 +75,7 @@ func TestXiaomiTCXImportAndMetadataRefresh(t *testing.T) {
 		!strings.Contains(xiaomi.Body.String(), `"type":"xiaomi"`) {
 		t.Fatalf("Xiaomi activity list: %d %s", xiaomi.Code, xiaomi.Body)
 	}
-	var feed activityFeed
+	var feed blogFeed
 	if err := json.Unmarshal(export(t, h), &feed); err != nil || len(feed.Activities) != 2 {
 		t.Fatalf("expected the 2 km Xiaomi walk in the feed: %+v, %v", feed, err)
 	}
@@ -93,6 +93,17 @@ func TestXiaomiTCXSportAndDeviceMetadata(t *testing.T) {
 		{"1", "Other", "Example running watch", "run", "Example running watch"},
 		{"4", "Other", "", "hike", ""},
 		{"", "Biking", "Strava with barometer", "ride", ""},
+		{"3", "Running", "", "treadmill", ""},
+		{"5", "Running", "", "run", ""},
+		{"6", "Biking", "", "ride", ""},
+		{"7", "Biking", "", "workout", ""},
+		{"9", "Other", "", "swim", ""},
+		{"11", "Other", "", "elliptical", ""},
+		{"12", "Other", "", "yoga", ""},
+		{"15", "Other", "", "hike", ""},
+		{"301", "Other", "", "stair", ""},
+		{"308", "Other", "", "strength", ""},
+		{"333", "Other", "", "indoor_walk", ""},
 	} {
 		body := strings.Replace(sampleTCX, `Sport="Running"`, `Sport="`+test.sport+`"`, 1)
 		body = strings.Replace(body, "</Activity>", "<Notes>Source: Mi Fitness cloud; sport type="+test.code+"</Notes><Creator><Name>"+test.creator+"</Name></Creator></Activity>", 1)

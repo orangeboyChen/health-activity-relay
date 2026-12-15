@@ -122,11 +122,11 @@ func TestManagedTCXKindCorrectionSurvivesHealthReimport(t *testing.T) {
 
 	assertType := func(kind string) {
 		t.Helper()
-		var feed activityFeed
+		var feed blogFeed
 		if err := json.Unmarshal(export(t, h), &feed); err != nil {
 			t.Fatal(err)
 		}
-		if len(feed.Activities) != 1 || feed.Activities[0].ID != "smoke-run-001" || feed.Activities[0].Kind != kind {
+		if len(feed.Activities) != 1 || feed.Activities[0].ID != blogActivityID([]byte("writer"), "smoke-run-001") || feed.Activities[0].Kind != kind {
 			t.Fatalf("incorrect exported type: %+v", feed)
 		}
 		pageReq := httptest.NewRequest("GET", adminOrigin+"/admin/api/activities?kind="+kind, nil)

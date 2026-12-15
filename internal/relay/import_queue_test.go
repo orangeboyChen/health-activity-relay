@@ -195,6 +195,66 @@ func TestManagedWorkerRecoversHealthAndTracksTCX(t *testing.T) {
 	})
 }
 
+func TestManagedUploadSurvivesRepeatedArchiveFailures(t *testing.T) {
+	config, c, _ := managedForTest(t)
+	ctx := t.Context()
+	db, closeDB, err := openPostgres(ctx, c.DatabaseURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeDB()
+	archive, err := newS3Archive(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	queue := managedImports{store: postgresStore{db: db, archive: unavailableArchive{}}, objects: archive, logger: logger}
+	handler := relayMux(config, logger, queue.store, queue.enqueue)
+	const payload = `{"workouts":[{"id":"retried-upload","name":"Yoga","start":"2026-05-06T11:00:00Z","duration":120}]}`
+	result := request(handler, "POST", "/ingest", config.IngestToken, "application/json", strings.NewReader(payload))
+	if result.Code != http.StatusAccepted {
+		t.Fatalf("upload returned %d: %s", result.Code, result.Body)
+	}
+
+	var job relayImportJob
+	delays := []time.Duration{2, 4, 8, 16, 32, 60, 60}
+	for i, seconds := range delays {
+		before := time.Now()
+		if queue.runOne(ctx) {
+			t.Fatalf("archive failure unexpectedly finished attempt %d", i+1)
+		}
+		if err := db.Take(&job).Error; err != nil {
+			t.Fatal(err)
+		}
+		delay := seconds * time.Second
+		if job.State != importPending || job.Attempts != i+1 ||
+			job.ReadyAt.Before(before.Add(delay)) || job.ReadyAt.After(time.Now().Add(delay)) {
+			t.Fatalf("attempt %d did not stay pending with a %s backoff: %+v", i+1, delay, job)
+		}
+		if err := db.Model(&job).Update("ready_at", time.Now().Add(-time.Second)).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := archive.client.StatObject(ctx, c.Bucket, job.key(), minio.StatObjectOptions{}); err != nil {
+		t.Fatalf("staged upload lost after retries: %v", err)
+	}
+	assertFeedIDs(t, handler, config.ReadToken, "smoke-run-001")
+
+	queue.store.archive = archive
+	if !queue.runOne(ctx) {
+		t.Fatal("upload did not finish after storage recovered")
+	}
+	if err := db.Take(&job).Error; err != nil || job.State != importDone {
+		t.Fatalf("recovered job: %+v, %v", job, err)
+	}
+	if !bytes.Contains(export(t, handler), []byte("retried-upload")) {
+		t.Fatal("recovered activity was not published")
+	}
+	for item := range archive.client.ListObjects(ctx, c.Bucket, minio.ListObjectsOptions{Prefix: "pending/"}) {
+		t.Fatalf("staged object was not cleaned up: %+v", item)
+	}
+}
+
 func TestStartIndexMigrationKeepsDuplicateOriginals(t *testing.T) {
 	db, cleanup, err := openPostgres(t.Context(), databaseForTest(t))
 	if err != nil {

@@ -146,6 +146,7 @@ func (q managedImports) runOne(ctx context.Context) bool {
 	cancel()
 
 	state, message := importDone, ""
+	readyAt := time.Now()
 	switch {
 	case errors.Is(err, errInvalidWorkout):
 		state, message = importFailed, "Expected a Health Auto Export Workouts JSON document."
@@ -153,12 +154,14 @@ func (q managedImports) runOne(ctx context.Context) bool {
 		state, message = importFailed, "The upload does not contain a valid TCX activity or exceeds the import limit."
 	case errors.Is(err, errMergeConflict):
 		state, message = importFailed, "The selected activity changed. Preview the import again."
-	case err != nil && job.Attempts < 3:
-		state = importPending
 	case err != nil:
-		state, message = importFailed, "Could not save the upload. Please try again."
+		// The client already received 202. Keep the staged upload and retry
+		// storage failures with capped backoff, however long the outage lasts.
+		state = importPending
+		backoff := time.Second << min(job.Attempts, 6)
+		readyAt = readyAt.Add(min(backoff, time.Minute))
 	}
-	saveCtx, readyAt := ctx, time.Now().Add(2*time.Second)
+	saveCtx := ctx
 	if ctx.Err() != nil {
 		// The work may be incomplete when the process stops. Let the replacement
 		// worker reclaim it immediately after a graceful shutdown.
@@ -178,14 +181,17 @@ func (q managedImports) runOne(ctx context.Context) bool {
 	if result.RowsAffected != 1 {
 		return false
 	}
-	if state != importPending {
-		if err := q.objects.client.RemoveObject(saveCtx, q.objects.bucket, job.key(), minio.RemoveObjectOptions{}); err != nil {
-			q.logger.Warn("could not remove staged upload", "error", err)
-		}
+	if state == importPending {
+		q.logger.Warn("background upload will retry", "job_id", job.ID, "source", job.Source,
+			"attempt", job.Attempts, "retry_at", readyAt, "elapsed", time.Since(started), "error", err)
+		return false
+	}
+	if err := q.objects.client.RemoveObject(saveCtx, q.objects.bucket, job.key(), minio.RemoveObjectOptions{}); err != nil {
+		q.logger.Warn("could not remove staged upload", "error", err)
 	}
 	q.logger.Info("background upload processed", "source", job.Source,
 		"state", state, "attempt", job.Attempts, "elapsed", time.Since(started), "error", err)
-	return state != importPending
+	return true
 }
 
 func runImportWorker(ctx context.Context, wake <-chan struct{}, work func(context.Context) bool) {

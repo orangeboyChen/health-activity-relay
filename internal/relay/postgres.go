@@ -222,13 +222,18 @@ func applyImport(tx *gorm.DB, source, object string, entry incoming, target stri
 		if replaying || source == "tcx" {
 			return false, nil
 		}
-		item.ID, target = link.ActivityID, ""
+		if link.ActivityID != item.ID {
+			// A duplicate source may refresh its original file, but it does not own
+			// the normalized activity it was linked to.
+			return false, tx.Model(&link).Where(&relaySourceRow{Source: source, SourceID: entry.Key}).
+				Update("original_id", object).Error
+		}
+		target = ""
 	case !errors.Is(err, gorm.ErrRecordNotFound):
 		return false, err
 	}
 	changed := false
-	var exact relayActivityRow
-	findExact := tx.Select("id").Take(&exact, clause.Eq{Column: "started", Value: activityStartKey(item.Date)}).Error
+	exact, findExact := findActivityAtStart(tx, item.Date)
 	if findExact != nil && !errors.Is(findExact, gorm.ErrRecordNotFound) {
 		return false, findExact
 	}
@@ -314,12 +319,20 @@ type candidate struct {
 	Minutes  float64   `json:"minutes"`
 }
 
+func findActivityAtStart(db *gorm.DB, started time.Time) (candidate, error) {
+	var match candidate
+	err := db.Model(&relayActivityRow{}).Select("id", "started", "distance", "minutes").
+		Take(&match, clause.Eq{Column: "started", Value: activityStartKey(started)}).Error
+	return match, err
+}
+
 type previewItem struct {
 	Key       string      `json:"key"`
 	Name      string      `json:"name"`
 	Item      activity    `json:"activity"`
 	Duplicate bool        `json:"duplicate"`
 	Matches   []candidate `json:"matches"`
+	SameStart *candidate  `json:"sameStart,omitempty"`
 }
 
 func (s postgresStore) preview(ctx context.Context, files []importFile) ([]previewItem, error) {
@@ -340,6 +353,14 @@ func (s postgresStore) preview(ctx context.Context, files []importFile) ([]previ
 			}
 			seen[entry.Key] = true
 			if !preview.Duplicate {
+				exact, err := findActivityAtStart(db, item.Date)
+				if err == nil {
+					preview.SameStart = &exact
+				} else if !errors.Is(err, gorm.ErrRecordNotFound) {
+					return nil, err
+				}
+			}
+			if !preview.Duplicate && preview.SameStart == nil {
 				if err := mergeCandidates(db, item).Select("id", "started", "distance", "minutes").Find(&preview.Matches).Error; err != nil {
 					return nil, err
 				}

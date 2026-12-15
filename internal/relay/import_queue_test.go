@@ -4,13 +4,16 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/minio/minio-go/v7"
@@ -25,6 +28,20 @@ func eventually(t *testing.T, ready func() bool) {
 		time.Sleep(25 * time.Millisecond)
 	}
 	t.Fatal("upload worker did not finish")
+}
+
+func TestReadStagedImportPreservesReadErrorsAndLargeLimits(t *testing.T) {
+	body, err := readStagedImport(io.NopCloser(strings.NewReader("upload")), math.MaxInt64)
+	if err != nil || string(body) != "upload" {
+		t.Fatalf("read with maximum limit: %q, %v", body, err)
+	}
+	if _, err := readStagedImport(io.NopCloser(strings.NewReader("upload")), 2); !errors.Is(err, errImportLimit) {
+		t.Fatalf("expected the upload limit, got %v", err)
+	}
+	disconnected := errors.New("temporary archive read failure")
+	if _, err := readStagedImport(io.NopCloser(iotest.ErrReader(disconnected)), 10); !errors.Is(err, disconnected) {
+		t.Fatalf("expected a retryable storage error, got %v", err)
+	}
 }
 
 func TestDiskWorkerProcessesRecoveredUpload(t *testing.T) {
@@ -96,6 +113,23 @@ func TestManagedWorkerRecoversHealthAndTracksTCX(t *testing.T) {
 	})
 	assertFeedIDs(t, h, config.ReadToken, "smoke-run-001")
 
+	moved := `{"workouts":[{"id":"same-start","name":"Yoga","start":"2026-04-05T09:00:00Z","duration":120}]}`
+	movedID, err := queue.enqueue(ctx, importRequest{Source: "health", Limit: config.MaxBodyBytes}, []byte(moved))
+	if err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, func() bool { return readStatus("/admin/api/import/"+movedID) == importDone })
+	var unchanged activityFeed
+	if err := json.Unmarshal(export(t, h), &unchanged); err != nil || len(unchanged.Activities) != 1 ||
+		unchanged.Activities[0].Kind != "run" || unchanged.Activities[0].Date.Format(time.RFC3339) != "2026-03-03T23:00:00Z" {
+		t.Fatalf("replayed alias overwrote the canonical activity: %+v, %v", unchanged, err)
+	}
+	var alias relaySourceRow
+	if err := db.Where(&relaySourceRow{Source: "health", SourceID: "same-start"}).Take(&alias).Error; err != nil ||
+		alias.OriginalID != archiveName(original{Data: []byte(moved)}).ID {
+		t.Fatalf("updated original was not attached: %+v, %v", alias, err)
+	}
+
 	upload := func(data string) string {
 		content, body := uploadForm(t, "import", "workout.tcx", []byte(data), "")
 		req := httptest.NewRequest("POST", adminOrigin+"/admin/api/import", body)
@@ -109,7 +143,21 @@ func TestManagedWorkerRecoversHealthAndTracksTCX(t *testing.T) {
 		return resp.Header().Get("Location")
 	}
 	// Same instant, different UTC offset and source. The existing entry remains canonical.
-	exact := strings.ReplaceAll(sampleTCX, "2026-03-03T23:01:00Z", "2026-03-04T07:00:00+08:00")
+	exact := strings.NewReplacer("2026-03-03T23:01:00Z", "2026-03-04T07:00:00+08:00", `Sport="Running"`, `Sport="Biking"`).Replace(sampleTCX)
+	content, body := uploadForm(t, "preview", "workout.tcx", []byte(exact), "")
+	previewReq := httptest.NewRequest("POST", adminOrigin+"/admin/api/import/preview", body)
+	previewReq.Header.Set("Origin", adminOrigin)
+	previewReq.Header.Set("Content-Type", content)
+	previewResp := httptest.NewRecorder()
+	h.ServeHTTP(previewResp, previewReq)
+	var preview struct {
+		Activities []previewItem
+	}
+	if previewResp.Code != http.StatusOK || json.Unmarshal(previewResp.Body.Bytes(), &preview) != nil ||
+		len(preview.Activities) != 1 || preview.Activities[0].SameStart == nil ||
+		preview.Activities[0].SameStart.ID != "smoke-run-001" || len(preview.Activities[0].Matches) != 0 {
+		t.Fatalf("an existing start must take precedence in the preview: %d %s", previewResp.Code, previewResp.Body)
+	}
 	path := upload(exact)
 	eventually(t, func() bool { return readStatus(path) == importDone })
 	assertFeedIDs(t, h, config.ReadToken, "smoke-run-001")
@@ -190,7 +238,12 @@ func TestManagedUploadRespondsBeforeActivityStoreUnlocks(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer cleanup()
+	stopped := false
+	defer func() {
+		if !stopped {
+			cleanup()
+		}
+	}()
 
 	db, closeDB, err := openPostgres(t.Context(), c.DatabaseURL)
 	if err != nil {
@@ -216,8 +269,20 @@ func TestManagedUploadRespondsBeforeActivityStoreUnlocks(t *testing.T) {
 		t.Fatal("upload waited on the activity transaction")
 	}
 	assertFeedIDs(t, h, config.ReadToken, "smoke-run-001")
+	var job relayImportJob
+	eventually(t, func() bool { return db.Take(&job).Error == nil && job.Attempts == 1 })
+	cleanup()
+	stopped = true
+	if err := db.Take(&job).Error; err != nil || job.State != importPending || job.ReadyAt.After(time.Now()) {
+		t.Fatalf("graceful shutdown did not release the lease: %+v, %v", job, err)
+	}
 	if err := tx.Commit().Error; err != nil {
 		t.Fatal(err)
 	}
-	eventually(t, func() bool { return bytes.Contains(export(t, h), []byte("queued-only")) })
+	restarted, stopRestarted, err := NewManaged(t.Context(), config, c, slog.Default())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stopRestarted()
+	eventually(t, func() bool { return bytes.Contains(export(t, restarted), []byte("queued-only")) })
 }

@@ -320,6 +320,8 @@ function renderPreview(preview) {
     row.append(node("strong", item.name), node("small", summary(item.activity)));
     if (item.duplicate) {
       row.append(node("small", "Already included"));
+    } else if (item.sameStart) {
+      row.append(node("small", "Same start time. File will be attached to " + summary(item.sameStart) + "."));
     } else if (item.matches?.length) {
       const label = node("label", "Possible duplicate");
       const select = node("select");

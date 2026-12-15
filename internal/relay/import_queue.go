@@ -98,23 +98,29 @@ func (q managedImports) claim(ctx context.Context) (job relayImportJob, err erro
 	return job, err
 }
 
+func readStagedImport(obj io.ReadCloser, limit int64) ([]byte, error) {
+	body, err := io.ReadAll(http.MaxBytesReader(nil, obj, limit))
+	var max *http.MaxBytesError
+	if errors.As(err, &max) {
+		return nil, errImportLimit
+	}
+	return body, err
+}
+
 func (q managedImports) process(ctx context.Context, job relayImportJob) error {
 	obj, err := q.objects.get(ctx, job.key())
 	if err != nil {
 		return err
 	}
 	defer obj.Close()
+	body, err := readStagedImport(obj, job.Limit)
+	if err != nil {
+		return err
+	}
 	if job.Source == "health" {
-		body, err := io.ReadAll(io.LimitReader(obj, job.Limit+1))
-		if err != nil {
-			return err
-		}
-		if int64(len(body)) > job.Limit {
-			return errImportLimit
-		}
 		return q.store.ingestBody(ctx, body)
 	}
-	req := &http.Request{Header: http.Header{"Content-Type": {job.ContentType}}, Body: obj}
+	req := &http.Request{Header: http.Header{"Content-Type": {job.ContentType}}, Body: io.NopCloser(bytes.NewReader(body))}
 	files, merges, err := readImport(nil, req, job.Limit)
 	if err != nil {
 		return errInvalidTCXImport
@@ -152,12 +158,19 @@ func (q managedImports) runOne(ctx context.Context) bool {
 	case err != nil:
 		state, message = importFailed, "Could not save the upload. Please try again."
 	}
-	if err != nil && ctx.Err() != nil {
-		// The pending job can be reclaimed after the lease when another instance starts.
-		return false
+	saveCtx, readyAt := ctx, time.Now().Add(2*time.Second)
+	if ctx.Err() != nil {
+		// The work may be incomplete when the process stops. Let the replacement
+		// worker reclaim it immediately after a graceful shutdown.
+		var stop context.CancelFunc
+		saveCtx, stop = context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+		defer stop()
+		if err != nil {
+			state, message, readyAt = importPending, "", time.Now()
+		}
 	}
-	result := q.store.db.WithContext(ctx).Model(&job).Where(clause.Eq{Column: "attempts", Value: job.Attempts}).
-		Updates(map[string]any{"state": state, "message": message, "ready_at": time.Now().Add(2 * time.Second)})
+	result := q.store.db.WithContext(saveCtx).Model(&job).Where(clause.Eq{Column: "attempts", Value: job.Attempts}).
+		Updates(map[string]any{"state": state, "message": message, "ready_at": readyAt})
 	if result.Error != nil {
 		q.logger.Error("could not record upload result", "error", result.Error)
 		return false
@@ -166,7 +179,7 @@ func (q managedImports) runOne(ctx context.Context) bool {
 		return false
 	}
 	if state != importPending {
-		if err := q.objects.client.RemoveObject(ctx, q.objects.bucket, job.key(), minio.RemoveObjectOptions{}); err != nil {
+		if err := q.objects.client.RemoveObject(saveCtx, q.objects.bucket, job.key(), minio.RemoveObjectOptions{}); err != nil {
 			q.logger.Warn("could not remove staged upload", "error", err)
 		}
 	}

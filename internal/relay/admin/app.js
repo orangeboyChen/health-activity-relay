@@ -369,11 +369,19 @@ find("commit").onclick = action(find("commit"), async () => {
   const merges = Object.fromEntries(Array.from(suggestions)
     .filter(([, select]) => select.value)
     .map(([key, select]) => [key, select.value]));
-  await api("import", { method: "POST", body: formData(selected, merges) });
+  const job = await api("import", { method: "POST", body: formData(selected, merges) });
   selectFiles([]);
   find("files").value = "";
-  feedback("Import complete.");
-  await loadActivities();
+  feedback("Import queued.");
+  for (;;) {
+    await new Promise(resolve => setTimeout(resolve, 1000));
+    const status = await api("import/" + encodeURIComponent(job.id));
+    if (status.state === "pending") continue;
+    if (status.state === "failed") throw new Error(status.message || "Import failed.");
+    feedback("Import complete.");
+    await loadActivities();
+    break;
+  }
 });
 find("cancel").onclick = () => { find("preview").hidden = true; };
 for (const field of ["filter", "year-filter", "kind-filter"]) {

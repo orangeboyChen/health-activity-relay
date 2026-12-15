@@ -36,6 +36,12 @@ curl --silent --show-error --fail --max-time 15 "$url/ingest" \
 
 docker rm --force "$container" >/dev/null
 start
-curl --silent --show-error --fail --max-time 15 "$url/activities.json" \
-  -H "Authorization: Bearer $read_token" |
-  jq -e '.updatedAt and (.activities | length == 1 and .[0].id == "smoke-run-001" and (.[0].route | length == 2))'
+for _ in {1..30}; do
+  if curl --silent --show-error --fail --max-time 15 "$url/activities.json" \
+    -H "Authorization: Bearer $read_token" |
+    jq -e '.updatedAt and (.activities | length == 1 and .[0].id == "smoke-run-001" and (.[0].route | length == 2))'; then
+    exit 0
+  fi
+  sleep 1
+done
+exit 1

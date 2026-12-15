@@ -16,8 +16,8 @@ func TestNormalizeActivity(t *testing.T) {
 	  {"id":"run","name":"跑步","start":"2026-04-01 08:00:00 +08:00","duration":1260,
 	   "distance":{"qty":3.2,"units":"mi"},"temperature":{"qty":68,"units":"degF"},
 	   "humidity":{"qty":63.2,"units":"%"},"elevationUp":{"qty":100,"units":"ft"},
-	   "airQualityIndex":601,"airQuality":{"qty":"47"},"place":" Synthetic Park ",
-	   "city":{"name":" Example City ","longitude":3,"latitude":4},
+	   "airQualityIndex":601,"airQuality":{"qty":"47"},"place":" Synthetic Park ","placeEn":" Example Park ",
+	   "city":{"name":" Example City ","nameEn":" Test City ","longitude":3,"latitude":4},
 	   "route":[{"longitude":200,"latitude":1},{"latitude":3},{"longitude":11,"latitude":21}]},
 	  {"id":"indoor","name":"Running","isIndoor":true,"start":"2026-04-01T02:01:00Z","duration":70,
 	   "distance":{"qty":1000,"units":"m"},"route":[{"longitude":1,"latitude":2}]},
@@ -35,7 +35,7 @@ func TestNormalizeActivity(t *testing.T) {
 	run := activities[1]
 	if run.Kind != "run" || run.DistanceKM != 5.1499 || *run.Temperature != 20 || *run.Humidity != 63 ||
 		*run.AscentMeters != 30 || *run.AirQualityIndex != 47 || run.Place != "Synthetic Park" ||
-		run.City.Name != "Example City" || len(run.Route) != 1 || run.Route[0] != (point{11, 21}) {
+		run.PlaceEn != "Example Park" || run.City.NameEn != "Test City" || run.City.Name != "Example City" || len(run.Route) != 1 || run.Route[0] != (point{11, 21}) {
 		t.Fatalf("wrong running metadata: %+v", run)
 	}
 	treadmill, walk, outdoor, yoga := activities[2], activities[3], activities[4], activities[5]
@@ -108,7 +108,7 @@ func TestReplayRejectsCorruptUploads(t *testing.T) {
 	}
 }
 
-func TestFeedOrderIsDeterministic(t *testing.T) {
+func TestFeedKeepsOneActivityPerStartAndOrdersByDate(t *testing.T) {
 	handler := testHandler(t, testConfig(t))
 	body := `{"workouts":[
 	  {"id":"z","name":"Yoga","start":"2026-04-02T00:00:00Z","duration":360},
@@ -124,7 +124,7 @@ func TestFeedOrderIsDeterministic(t *testing.T) {
 		t.Fatal(err)
 	}
 	activities := snapshot.Activities
-	if len(activities) != 3 || activities[0].ID != "a" || activities[1].ID != "z" || activities[2].ID != "older" {
+	if len(activities) != 2 || activities[0].ID != "z" || activities[1].ID != "older" {
 		t.Fatalf("unexpected activity order: %+v", activities)
 	}
 }

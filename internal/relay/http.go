@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"mime"
 	"net/http"
+	"path/filepath"
 	"strings"
 	"time"
 )
@@ -23,6 +24,15 @@ type Config struct {
 
 // New recovers the last activity feed and returns the receiver's HTTP handler.
 func New(config Config, logger *slog.Logger) (http.Handler, error) {
+	return newFilesystem(nil, config, logger)
+}
+
+// NewWithWorker starts the durable filesystem upload worker for the service lifetime.
+func NewWithWorker(ctx context.Context, config Config, logger *slog.Logger) (http.Handler, error) {
+	return newFilesystem(ctx, config, logger)
+}
+
+func newFilesystem(ctx context.Context, config Config, logger *slog.Logger) (http.Handler, error) {
 	if config.DataDir == "" {
 		return nil, errors.New("a data directory is required")
 	}
@@ -33,7 +43,16 @@ func New(config Config, logger *slog.Logger) (http.Handler, error) {
 	if err != nil {
 		return nil, err
 	}
-	return relayMux(config, logger, store), nil
+	var enqueue enqueueImport
+	if ctx != nil {
+		queue := diskImports{directory: filepath.Join(config.DataDir, "pending"), store: store, logger: logger, wake: make(chan struct{}, 1)}
+		if err := makeDirectory(queue.directory); err != nil {
+			return nil, err
+		}
+		go runImportWorker(ctx, queue.wake, queue.runOne)
+		enqueue = queue.enqueue
+	}
+	return relayMux(config, logger, store, enqueue), nil
 }
 
 func validateConfig(config Config) error {
@@ -51,8 +70,11 @@ type feedRepository interface {
 	loadFeed(context.Context) (feedSnapshot, error)
 }
 
-func relayMux(config Config, logger *slog.Logger, source feedRepository) *http.ServeMux {
+func relayMux(config Config, logger *slog.Logger, source feedRepository, queues ...enqueueImport) *http.ServeMux {
 	r := receiver{store: source, logger: logger, maxBodyBytes: config.MaxBodyBytes}
+	if len(queues) != 0 {
+		r.enqueue = queues[0]
+	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /ingest", authorize(config.IngestToken, r.ingest))
 	mux.HandleFunc("GET /activities.json", authorize(config.ReadToken, r.activities))
@@ -86,6 +108,7 @@ type receiver struct {
 	store        feedRepository
 	logger       *slog.Logger
 	maxBodyBytes int64
+	enqueue      enqueueImport
 }
 
 func (r receiver) ingest(w http.ResponseWriter, request *http.Request) {
@@ -103,6 +126,20 @@ func (r receiver) ingest(w http.ResponseWriter, request *http.Request) {
 			return
 		}
 		http.Error(w, "could not read upload", http.StatusBadRequest)
+		return
+	}
+	if r.enqueue != nil {
+		if _, err := workoutPayload(body); err != nil {
+			http.Error(w, "expected a Health Auto Export Workouts JSON document", http.StatusBadRequest)
+			return
+		}
+		if _, err := r.enqueue(request.Context(), importRequest{Source: "health", Limit: r.maxBodyBytes}, body); err != nil {
+			r.logger.Error("could not stage workout upload", "error", err)
+			http.Error(w, "could not save upload", http.StatusServiceUnavailable)
+			return
+		}
+		r.logger.InfoContext(request.Context(), "workout upload queued", "bytes", len(body), "elapsed", time.Since(started))
+		w.WriteHeader(http.StatusAccepted)
 		return
 	}
 	if err := r.store.ingestBody(request.Context(), body); err != nil {

@@ -12,6 +12,9 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 	_ "time/tzdata"
 )
 
@@ -19,13 +22,14 @@ import (
 var adminFiles embed.FS
 
 type adminService struct {
-	store  postgresStore
-	keys   *passkeys
-	logger *slog.Logger
-	origin string
-	host   string
-	limit  int64
-	zone   *time.Location
+	store   postgresStore
+	keys    *passkeys
+	logger  *slog.Logger
+	origin  string
+	host    string
+	limit   int64
+	zone    *time.Location
+	enqueue enqueueImport
 }
 
 func newAdmin(store postgresStore, config ManagementConfig, logger *slog.Logger) (*adminService, error) {
@@ -60,6 +64,7 @@ func (a *adminService) mount(root *http.ServeMux) {
 	sub.HandleFunc("GET /admin/api/activities", a.requireAdmin(a.activities))
 	sub.HandleFunc("POST /admin/api/import/preview", a.requireAdmin(a.upload(false)))
 	sub.HandleFunc("POST /admin/api/import", a.requireAdmin(a.upload(true)))
+	sub.HandleFunc("GET /admin/api/import/{id}", a.requireAdmin(a.importStatus))
 	sub.HandleFunc("DELETE /admin/api/activities/{id}", a.requireAdmin(a.updateActivity(deletedFlag, true)))
 	sub.HandleFunc("POST /admin/api/activities/{id}/restore", a.requireAdmin(a.updateActivity(deletedFlag, false)))
 	sub.HandleFunc("POST /admin/api/activities/{id}/hide", a.requireAdmin(a.updateActivity(hiddenFlag, true)))
@@ -216,8 +221,69 @@ type fileProblem struct {
 	Message string `json:"message"`
 }
 
+var errInvalidTCXImport = errors.New("the upload does not contain a valid TCX activity")
+
+func parseImportedTCX(files []original) ([]importFile, []fileProblem) {
+	ready := []importFile{}
+	problems := []fileProblem{}
+	for _, file := range files {
+		imported, err := parseTCX(file)
+		if err != nil {
+			problems = append(problems, fileProblem{file.Name, err.Error()})
+			continue
+		}
+		ready = append(ready, imported)
+	}
+	return ready, problems
+}
+
+func (a *adminService) importStatus(w http.ResponseWriter, r *http.Request) {
+	var status relayImportJob
+	err := a.store.db.WithContext(r.Context()).Select("id", "state", "message").Take(&status, clause.Eq{Column: "id", Value: r.PathValue("id")}).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		http.Error(w, "import not found", http.StatusNotFound)
+		return
+	}
+	if err != nil {
+		a.failed(w, err)
+		return
+	}
+	writeJSON(w, status)
+}
+
+func (a *adminService) enqueueTCX(w http.ResponseWriter, r *http.Request) {
+	contentType := r.Header.Get("Content-Type")
+	mediaType, params, err := mime.ParseMediaType(contentType)
+	if err != nil || mediaType != "multipart/form-data" || params["boundary"] == "" {
+		http.Error(w, "choose TCX or ZIP files to upload", http.StatusBadRequest)
+		return
+	}
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, a.limit))
+	var max *http.MaxBytesError
+	switch {
+	case errors.As(err, &max):
+		http.Error(w, "upload exceeds the import size or file limit", http.StatusRequestEntityTooLarge)
+	case err != nil:
+		http.Error(w, "could not read upload", http.StatusBadRequest)
+	default:
+		id, err := a.enqueue(r.Context(), importRequest{Source: "tcx", ContentType: contentType, Limit: a.limit}, body)
+		if err != nil {
+			a.failed(w, err)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Location", "/admin/api/import/"+id)
+		w.WriteHeader(http.StatusAccepted)
+		writeJSON(w, map[string]string{"id": id})
+	}
+}
+
 func (a *adminService) upload(commit bool) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		if commit && a.enqueue != nil {
+			a.enqueueTCX(w, r)
+			return
+		}
 		started := time.Now()
 		files, merges, err := readImport(w, r, a.limit)
 		if err != nil {
@@ -229,19 +295,10 @@ func (a *adminService) upload(commit bool) http.HandlerFunc {
 			}
 			return
 		}
-		ready := []importFile{}
-		problems := []fileProblem{}
-		for _, file := range files {
-			imported, err := parseTCX(file)
-			if err != nil {
-				problems = append(problems, fileProblem{file.Name, err.Error()})
-				continue
-			}
-			ready = append(ready, imported)
-		}
+		ready, problems := parseImportedTCX(files)
 		if commit {
 			if len(ready) == 0 {
-				http.Error(w, "the upload does not contain a valid TCX activity", 400)
+				http.Error(w, errInvalidTCXImport.Error(), 400)
 				return
 			}
 			if err := a.store.importFiles(r.Context(), "tcx", ready, merges); err != nil {

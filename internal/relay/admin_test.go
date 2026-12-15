@@ -101,7 +101,7 @@ func managedForTest(t *testing.T) (Config, ManagementConfig, http.Handler) {
 	if err := os.WriteFile(filepath.Join(config.DataDir, "uploads", "example.json"), readFixture(t), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	h, closeDB, err := NewManaged(t.Context(), config, c, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	h, closeDB, err := newManagedTest(t.Context(), config, c, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -303,7 +303,7 @@ func TestManagedActivityLifecycle(t *testing.T) {
 	session = signIn("login", "", nil, key)
 	check(do("GET", "/admin/api/activities", "", nil, "", "", session), 200, "smoke-run-001")
 	c.ImportLegacy = false
-	restarted, closeDB, err := NewManaged(t.Context(), config, c, slog.Default())
+	restarted, closeDB, err := newManagedTest(t.Context(), config, c, slog.Default())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -340,7 +340,7 @@ func TestManagementConfiguration(t *testing.T) {
 	if _, err := newS3Archive(ManagementConfig{}); err == nil {
 		t.Fatal("missing S3 configuration accepted")
 	}
-	if _, _, err := NewManaged(t.Context(), testConfig(t), ManagementConfig{}, slog.Default()); err == nil {
+	if _, _, err := newManagedTest(t.Context(), testConfig(t), ManagementConfig{}, slog.Default()); err == nil {
 		t.Fatal("missing database backend accepted")
 	}
 }
@@ -439,20 +439,20 @@ func TestManagedStartupErrors(t *testing.T) {
 	c := ManagementConfig{DatabaseURL: databaseForTest(t), Endpoint: "http://127.0.0.1:9", Bucket: "relay-test", AccessKey: "user", SecretKey: "secret"}
 	cfg := testConfig(t)
 	c.BootstrapToken = cfg.ReadToken
-	if _, _, err := NewManaged(t.Context(), cfg, c, slog.Default()); err == nil {
+	if _, _, err := newManagedTest(t.Context(), cfg, c, slog.Default()); err == nil {
 		t.Fatal("shared administrator token accepted")
 	}
 	c.BootstrapToken = ""
 	c.Origin = "invalid"
-	if _, _, err := NewManaged(t.Context(), cfg, c, slog.Default()); err == nil {
+	if _, _, err := newManagedTest(t.Context(), cfg, c, slog.Default()); err == nil {
 		t.Fatal("invalid administrator origin was accepted")
 	}
 	c.DatabaseURL = "postgres://%zz"
-	if _, _, err := NewManaged(t.Context(), cfg, c, slog.Default()); err == nil {
+	if _, _, err := newManagedTest(t.Context(), cfg, c, slog.Default()); err == nil {
 		t.Fatal("invalid database URL was accepted")
 	}
 	cfg.MaxBodyBytes = 0
-	if _, _, err := NewManaged(t.Context(), cfg, c, slog.Default()); err == nil {
+	if _, _, err := newManagedTest(t.Context(), cfg, c, slog.Default()); err == nil {
 		t.Fatal("invalid core settings were accepted")
 	}
 }
@@ -460,7 +460,7 @@ func TestManagedStartupErrors(t *testing.T) {
 func TestOpenSetupClosesAfterFirstPasskey(t *testing.T) {
 	config, c, _ := managedForTest(t)
 	c.OpenSetup, c.BootstrapToken, c.ImportLegacy = true, "", false
-	h, closeDB, err := NewManaged(t.Context(), config, c, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	h, closeDB, err := newManagedTest(t.Context(), config, c, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -527,4 +527,8 @@ func TestLocalPasskeyOriginAndOpenSetup(t *testing.T) {
 	if _, err := ManagementFromEnv(func(key string) string { return env[key] }); err == nil {
 		t.Fatal("invalid open setup configuration accepted")
 	}
+}
+
+func newManagedTest(ctx context.Context, config Config, c ManagementConfig, logger *slog.Logger) (http.Handler, func(), error) {
+	return newManaged(ctx, config, c, logger, false)
 }

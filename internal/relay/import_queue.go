@@ -1,0 +1,191 @@
+package relay
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"errors"
+	"io"
+	"log/slog"
+	"net/http"
+	"time"
+
+	"github.com/minio/minio-go/v7"
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
+)
+
+const (
+	importPending = "pending"
+	importDone    = "complete"
+	importFailed  = "failed"
+)
+
+type importRequest struct {
+	Source      string
+	ContentType string
+	Limit       int64
+}
+
+type enqueueImport func(context.Context, importRequest, []byte) (string, error)
+
+type relayImportJob struct {
+	ID          string    `gorm:"primaryKey;type:text" json:"id"`
+	CreatedAt   time.Time `gorm:"index:relay_import_fifo,priority:2" json:"-"`
+	ReadyAt     time.Time `json:"-"`
+	State       string    `gorm:"index:relay_import_fifo,priority:1;not null" json:"state"`
+	Message     string    `json:"message,omitempty"`
+	Attempts    int       `json:"-"`
+	Source      string    `json:"-"`
+	ContentType string    `json:"-"`
+	Limit       int64     `json:"-"`
+}
+
+func (relayImportJob) TableName() string { return "relay_import_jobs" }
+
+func (job relayImportJob) key() string { return "pending/" + job.ID }
+
+type managedImports struct {
+	store   postgresStore
+	objects s3Archive
+	logger  *slog.Logger
+	wake    chan struct{}
+}
+
+func (q managedImports) enqueue(ctx context.Context, request importRequest, body []byte) (string, error) {
+	job := relayImportJob{ID: rand.Text(), State: importPending, ReadyAt: time.Now(),
+		Source: request.Source, ContentType: request.ContentType, Limit: request.Limit}
+	_, err := q.objects.client.PutObject(ctx, q.objects.bucket, job.key(), bytes.NewReader(body), int64(len(body)),
+		minio.PutObjectOptions{ContentType: "application/octet-stream"})
+	if err != nil {
+		return "", err
+	}
+	if err := q.store.db.WithContext(ctx).Create(&job).Error; err != nil {
+		// A connection failure after COMMIT can be ambiguous, so keep the staged payload.
+		return "", err
+	}
+	select {
+	case q.wake <- struct{}{}:
+	default:
+	}
+	return job.ID, nil
+}
+
+func (q managedImports) claim(ctx context.Context) (job relayImportJob, err error) {
+	err = q.store.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var next relayImportJob
+		err := tx.Where(clause.Eq{Column: "state", Value: importPending}).
+			Order(clause.OrderBy{Columns: []clause.OrderByColumn{
+				{Column: clause.Column{Name: "created_at"}},
+				{Column: clause.Column{Name: "id"}},
+			}}).Clauses(clause.Locking{Strength: clause.LockingStrengthUpdate}).Take(&next).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) || (err == nil && next.ReadyAt.After(time.Now())) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		next.Attempts++
+		next.ReadyAt = time.Now().Add(5 * time.Minute)
+		if err := tx.Model(&next).Updates(map[string]any{
+			"attempts": next.Attempts, "ready_at": next.ReadyAt,
+		}).Error; err != nil {
+			return err
+		}
+		job = next
+		return nil
+	})
+	return job, err
+}
+
+func (q managedImports) process(ctx context.Context, job relayImportJob) error {
+	obj, err := q.objects.get(ctx, job.key())
+	if err != nil {
+		return err
+	}
+	defer obj.Close()
+	if job.Source == "health" {
+		body, err := io.ReadAll(io.LimitReader(obj, job.Limit+1))
+		if err != nil {
+			return err
+		}
+		if int64(len(body)) > job.Limit {
+			return errImportLimit
+		}
+		return q.store.ingestBody(ctx, body)
+	}
+	req := &http.Request{Header: http.Header{"Content-Type": {job.ContentType}}, Body: obj}
+	files, merges, err := readImport(nil, req, job.Limit)
+	if err != nil {
+		return errInvalidTCXImport
+	}
+	ready, _ := parseImportedTCX(files)
+	if len(ready) == 0 {
+		return errInvalidTCXImport
+	}
+	return q.store.importFiles(ctx, "tcx", ready, merges)
+}
+
+func (q managedImports) runOne(ctx context.Context) bool {
+	job, err := q.claim(ctx)
+	if err != nil {
+		q.logger.Error("could not claim upload", "error", err)
+	}
+	if err != nil || job.ID == "" {
+		return false
+	}
+	started := time.Now()
+	process, cancel := context.WithTimeout(ctx, 4*time.Minute)
+	err = q.process(process, job)
+	cancel()
+
+	state, message := importDone, ""
+	switch {
+	case errors.Is(err, errInvalidWorkout):
+		state, message = importFailed, "Expected a Health Auto Export Workouts JSON document."
+	case errors.Is(err, errInvalidTCXImport), errors.Is(err, errImportLimit):
+		state, message = importFailed, "The upload does not contain a valid TCX activity or exceeds the import limit."
+	case errors.Is(err, errMergeConflict):
+		state, message = importFailed, "The selected activity changed. Preview the import again."
+	case err != nil && job.Attempts < 3:
+		state = importPending
+	case err != nil:
+		state, message = importFailed, "Could not save the upload. Please try again."
+	}
+	if err != nil && ctx.Err() != nil {
+		// The pending job can be reclaimed after the lease when another instance starts.
+		return false
+	}
+	result := q.store.db.WithContext(ctx).Model(&job).Where(clause.Eq{Column: "attempts", Value: job.Attempts}).
+		Updates(map[string]any{"state": state, "message": message, "ready_at": time.Now().Add(2 * time.Second)})
+	if result.Error != nil {
+		q.logger.Error("could not record upload result", "error", result.Error)
+		return false
+	}
+	if result.RowsAffected != 1 {
+		return false
+	}
+	if state != importPending {
+		if err := q.objects.client.RemoveObject(ctx, q.objects.bucket, job.key(), minio.RemoveObjectOptions{}); err != nil {
+			q.logger.Warn("could not remove staged upload", "error", err)
+		}
+	}
+	q.logger.Info("background upload processed", "source", job.Source,
+		"state", state, "attempt", job.Attempts, "elapsed", time.Since(started), "error", err)
+	return state != importPending
+}
+
+func runImportWorker(ctx context.Context, wake <-chan struct{}, work func(context.Context) bool) {
+	poll := time.NewTicker(time.Second)
+	defer poll.Stop()
+	for {
+		for ctx.Err() == nil && work(ctx) {
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-poll.C:
+		case <-wake:
+		}
+	}
+}

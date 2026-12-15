@@ -11,7 +11,7 @@ import (
 func TestManagedFeedVisibilityAndBulkDelete(t *testing.T) {
 	config, c, _ := managedForTest(t)
 	c.OpenSetup, c.ImportLegacy = true, false
-	h, cleanup, err := NewManaged(t.Context(), config, c, slog.Default())
+	h, cleanup, err := newManagedTest(t.Context(), config, c, slog.Default())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -85,7 +85,7 @@ func TestManagedFeedVisibilityAndBulkDelete(t *testing.T) {
 func TestManagedTCXKindCorrectionSurvivesHealthReimport(t *testing.T) {
 	config, c, _ := managedForTest(t)
 	c.OpenSetup, c.ImportLegacy = true, false
-	h, cleanup, err := NewManaged(t.Context(), config, c, slog.Default())
+	h, cleanup, err := newManagedTest(t.Context(), config, c, slog.Default())
 	if err != nil {
 		t.Fatal(err)
 	}

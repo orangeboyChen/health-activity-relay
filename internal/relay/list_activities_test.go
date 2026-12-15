@@ -28,7 +28,7 @@ type listedActivityPage struct {
 func TestManagedActivityPagesAndFilters(t *testing.T) {
 	config, c, _ := managedForTest(t)
 	c.ActivityZone, c.OpenSetup, c.ImportLegacy = "Asia/Shanghai", true, false
-	h, cleanup, err := NewManaged(t.Context(), config, c, slog.Default())
+	h, cleanup, err := newManagedTest(t.Context(), config, c, slog.Default())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -36,7 +36,7 @@ func TestManagedActivityPagesAndFilters(t *testing.T) {
 	history := `{"workouts":[
 	{"id":"old","name":"Running","start":"2025-12-31T15:59:59Z","duration":1200,"distance":{"qty":5,"units":"km"}},
 	{"id":"new-b","name":"Running","start":"2025-12-31T16:00:00Z","duration":1200,"distance":{"qty":5,"units":"km"}},
-	{"id":"new-a","name":"Running","start":"2025-12-31T16:00:00Z","duration":1200,"distance":{"qty":5,"units":"km"}},
+	{"id":"new-a","name":"Running","start":"2025-12-31T16:00:00.001Z","duration":1200,"distance":{"qty":5,"units":"km"}},
 	{"id":"other","name":"Yoga","start":"2026-01-01T10:00:00Z","duration":2400}
 	]}`
 	if actual := request(h, "POST", "/ingest", config.IngestToken, "application/json", strings.NewReader(history)); actual.Code != 204 {
@@ -96,7 +96,7 @@ func TestManagedActivityPagesAndFilters(t *testing.T) {
 		}
 	}
 	c.ActivityZone = "Invalid/Zone"
-	if _, closeInvalid, err := NewManaged(t.Context(), config, c, slog.Default()); err == nil {
+	if _, closeInvalid, err := newManagedTest(t.Context(), config, c, slog.Default()); err == nil {
 		closeInvalid()
 		t.Fatal("invalid time zone was accepted")
 	}

@@ -28,6 +28,7 @@ type store struct {
 	directory string
 	mu        sync.Mutex
 	records   map[string]activity
+	started   map[time.Time]string
 	seen      map[[sha256.Size]byte]struct{}
 	sequence  uint64
 	snapshot  atomic.Pointer[feedSnapshot]
@@ -59,6 +60,7 @@ func openStore(dataDir string) (*store, error) {
 	store := &store{
 		directory:   directory,
 		records:     make(map[string]activity),
+		started:     make(map[time.Time]string),
 		seen:        make(map[[sha256.Size]byte]struct{}),
 		syncArchive: syncDirectory,
 	}
@@ -105,8 +107,8 @@ func (s *store) replay(name string) (*time.Time, error) {
 	if err != nil {
 		return nil, err
 	}
-	updates, feedChanged := changedActivities(s.records, items)
-	maps.Copy(s.records, updates)
+	updates, feedChanged := changedActivities(s.records, s.uniqueStarts(items))
+	s.applyUpdates(updates)
 	s.seen[digest] = struct{}{}
 	s.sequence = sequence
 	if !feedChanged {
@@ -131,7 +133,7 @@ func (s *store) save(body []byte, items []activity) error {
 	}
 
 	timestamp := time.Now().UTC().Truncate(time.Millisecond)
-	updates, feedChanged := changedActivities(s.records, items)
+	updates, feedChanged := changedActivities(s.records, s.uniqueStarts(items))
 	var snapshot *feedSnapshot
 	if feedChanged {
 		next := maps.Clone(s.records)
@@ -174,12 +176,54 @@ func (s *store) commitPending() error {
 	}
 	s.sequence++
 	s.seen[s.pending.digest] = struct{}{}
-	maps.Copy(s.records, s.pending.updates)
+	s.applyUpdates(s.pending.updates)
 	if snapshot := s.pending.snapshot; snapshot != nil {
 		s.snapshot.Store(snapshot)
 	}
 	s.pending = nil
 	return nil
+}
+
+func activityStartKey(started time.Time) time.Time {
+	return started.UTC().Truncate(time.Microsecond)
+}
+
+func (s *store) uniqueStarts(items []activity) []activity {
+	claims := make(map[time.Time]string)
+	moved := make(map[string]time.Time)
+	var kept []activity
+	for _, item := range items {
+		start := activityStartKey(item.Date)
+		owner, local := claims[start]
+		if !local {
+			owner = s.started[start]
+		}
+		if owner != "" && owner != item.ID {
+			continue
+		}
+		previous, seen := moved[item.ID]
+		if !seen {
+			previous = activityStartKey(s.records[item.ID].Date)
+		}
+		if !previous.IsZero() && previous != start {
+			claims[previous] = ""
+		}
+		claims[start], moved[item.ID] = item.ID, start
+		kept = append(kept, item)
+	}
+	return kept
+}
+
+func (s *store) applyUpdates(updates map[string]activity) {
+	for id := range updates {
+		if previous, exists := s.records[id]; exists {
+			delete(s.started, activityStartKey(previous.Date))
+		}
+	}
+	for id, item := range updates {
+		s.started[activityStartKey(item.Date)] = id
+		s.records[id] = item
+	}
 }
 
 // changedActivities compares only IDs touched by the upload. Resolve repeated

@@ -71,6 +71,10 @@ func ManagementFromEnv(env func(string) string) (ManagementConfig, error) {
 }
 
 func NewManaged(ctx context.Context, config Config, c ManagementConfig, logger *slog.Logger) (http.Handler, func(), error) {
+	return newManaged(ctx, config, c, logger, true)
+}
+
+func newManaged(ctx context.Context, config Config, c ManagementConfig, logger *slog.Logger, worker bool) (http.Handler, func(), error) {
 	if err := validateConfig(config); err != nil {
 		return nil, nil, err
 	}
@@ -97,7 +101,25 @@ func NewManaged(ctx context.Context, config Config, c ManagementConfig, logger *
 		closeDB()
 		return nil, nil, err
 	}
-	mux := relayMux(config, logger, s)
+	var enqueue enqueueImport
+	if worker {
+		queue := managedImports{store: s, objects: objects, logger: logger, wake: make(chan struct{}, 1)}
+		workerCtx, stop := context.WithCancel(ctx)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			runImportWorker(workerCtx, queue.wake, queue.runOne)
+		}()
+		enqueue = queue.enqueue
+		admin.enqueue = enqueue
+		closeStorage := closeDB
+		closeDB = func() {
+			stop()
+			<-done
+			closeStorage()
+		}
+	}
+	mux := relayMux(config, logger, s, enqueue)
 	admin.mount(mux)
 	return mux, closeDB, nil
 }

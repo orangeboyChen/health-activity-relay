@@ -227,7 +227,20 @@ func applyImport(tx *gorm.DB, source, object string, entry incoming, target stri
 		return false, err
 	}
 	changed := false
-	if target != "" {
+	var exact relayActivityRow
+	findExact := tx.Select("id").Take(&exact, clause.Eq{Column: "started", Value: activityStartKey(item.Date)}).Error
+	if findExact != nil && !errors.Is(findExact, gorm.ErrRecordNotFound) {
+		return false, findExact
+	}
+	if findExact == nil && exact.ID != item.ID {
+		if link.ActivityID != "" {
+			return false, nil
+		}
+		if target != "" && target != exact.ID {
+			return false, errMergeConflict
+		}
+		item.ID = exact.ID
+	} else if target != "" {
 		var match relayActivityRow
 		err := mergeCandidates(tx, item).Select("id").Take(&match, clause.Eq{Column: "id", Value: target}).Error
 		if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -280,7 +293,7 @@ func upsertActivity(tx *gorm.DB, item activity) (bool, error) {
 		kind = existing.KindOverride
 	}
 	row := relayActivityRow{
-		ID: item.ID, Data: data, Started: item.Date, Kind: kind, Distance: item.DistanceKM,
+		ID: item.ID, Data: data, Started: activityStartKey(item.Date), Kind: kind, Distance: item.DistanceKM,
 		Minutes: item.DurationMinutes, MeasuredDistanceKM: item.measurements.distanceKM,
 		MeasuredDurationSeconds: item.measurements.durationSeconds,
 	}

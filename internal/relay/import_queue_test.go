@@ -87,12 +87,12 @@ func TestExistingZeppActivityRefreshesMetadata(t *testing.T) {
 		t.Fatal(err)
 	}
 	store := postgresStore{db: db, archive: archive}
-	body := zeppTCX("Other", "13", 540)
+	body := zeppTCX("Walking", "13", 540)
 	legacy, err := parseTCX(original{Name: "old.tcx", Data: []byte(body)})
 	if err != nil {
 		t.Fatal(err)
 	}
-	legacy.Workouts[0].Item.Kind, legacy.Workouts[0].Item.Title = "workout", "Zepp Life workout (type 13)"
+	legacy.Workouts[0].Item.Kind, legacy.Workouts[0].Item.Title = "walk", "Walking"
 	if err := store.importFiles(t.Context(), "tcx", []importFile{legacy}, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -102,9 +102,19 @@ func TestExistingZeppActivityRefreshesMetadata(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for range 2 {
-		if err := store.importFiles(t.Context(), "tcx", []importFile{updated}, nil); err != nil {
+	preview, err := store.preview(t.Context(), []importFile{updated})
+	if err != nil || len(preview) != 1 || !preview[0].Duplicate || !preview[0].MetadataUpdate {
+		t.Fatalf("existing Zepp archive should be eligible for a metadata update: %+v, %v", preview, err)
+	}
+	for _, file := range []importFile{updated, updated, legacy} {
+		if err := store.importFiles(t.Context(), "tcx", []importFile{file}, nil); err != nil {
 			t.Fatal(err)
+		}
+	}
+	for _, file := range []importFile{updated, legacy} {
+		preview, err = store.preview(t.Context(), []importFile{file})
+		if err != nil || len(preview) != 1 || !preview[0].Duplicate || preview[0].MetadataUpdate {
+			t.Fatalf("matching metadata and an older archive should remain duplicates: %+v, %v", preview, err)
 		}
 	}
 	snapshot, err := store.loadFeed(t.Context())
@@ -119,7 +129,7 @@ func TestExistingZeppActivityRefreshesMetadata(t *testing.T) {
 		t.Fatalf("expected the existing health workout: %+v", health)
 	}
 	got := feed.Activities[0]
-	if got.ID != legacy.Workouts[0].Key || got.Kind != "hike" || got.Source != "zepp" ||
+	if got.ID != legacy.Workouts[0].Key || !strings.HasSuffix(got.ID, "-walk") || got.Kind != "hike" || got.Source != "zepp" ||
 		got.DeviceName != "Example watch" || got.DistanceKM != 0.54 || len(got.Route) != 2 {
 		t.Fatalf("unexpected refreshed activity: %+v", got)
 	}

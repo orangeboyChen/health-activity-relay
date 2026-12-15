@@ -77,9 +77,13 @@ func (item tcxWorkout) deviceName() string {
 	return ""
 }
 
-func (item tcxWorkout) classification() (kind, title, source string) {
+func (item tcxWorkout) sportKind() string {
 	sport := strings.ToLower(strings.TrimSpace(item.Sport))
-	kind = map[string]string{"running": "run", "walking": "walk", "hiking": "hike", "biking": "ride"}[sport]
+	return map[string]string{"running": "run", "walking": "walk", "hiking": "hike", "biking": "ride"}[sport]
+}
+
+func (item tcxWorkout) classification() (kind, title, source string) {
+	kind = item.sportKind()
 	code, tagged := item.zeppType()
 	if !tagged {
 		return kind, item.Sport, "tcx"
@@ -142,8 +146,11 @@ func parseTCX(file original) (importFile, error) {
 		}
 		keyKind := kind
 		if code, _ := item.zeppType(); code == "13" {
-			// Zepp archives originally classified this type as a general workout.
-			keyKind = "workout"
+			// Match the previous classifier so an existing import keeps its identity.
+			keyKind = item.sportKind()
+			if keyKind == "" {
+				keyKind = "workout"
+			}
 		}
 		id := source + "-" + start.Format("20060102T150405.999999999Z") + "-" + keyKind
 		normalized := activity{

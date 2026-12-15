@@ -678,7 +678,9 @@ function renderPreview(preview: ImportPreview) {
         node("strong", item.name),
         node("small", summary(item.activity)),
       );
-      if (item.duplicate) {
+      if (item.metadataUpdate === true) {
+        row.append(node("small", "Ready to update activity details"));
+      } else if (item.duplicate) {
         row.append(node("small", "Already included"));
       } else if (item.sameStart) {
         row.append(
@@ -705,7 +707,9 @@ function renderPreview(preview: ImportPreview) {
       return row;
     }),
   );
-  ui.commit.hidden = !preview.activities.some((item) => !item.duplicate);
+  ui.commit.hidden = !preview.activities.some(
+    (item) => !item.duplicate || item.metadataUpdate === true,
+  );
   ui.preview.hidden = false;
   ui.preview.scrollIntoView({ block: "nearest" });
 }

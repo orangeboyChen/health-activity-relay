@@ -230,9 +230,13 @@ func (s postgresStore) write(ctx context.Context, change func(*gorm.DB) (bool, e
 func applyImport(tx *gorm.DB, source, object string, entry incoming, target string, replaying bool) (bool, error) {
 	item := entry.Item
 	var link relaySourceRow
-	err := tx.Select("activity_id", "source", "source_id").Where(&relaySourceRow{Source: source, SourceID: entry.Key}).Take(&link).Error
+	err := tx.Select("activity_id", "source", "source_id", "original_id").
+		Where(&relaySourceRow{Source: source, SourceID: entry.Key}).Take(&link).Error
 	switch {
 	case err == nil:
+		if link.permitsZeppRefresh(item, object, replaying) {
+			return refreshZeppMetadata(tx, link, item, object)
+		}
 		// A replay can backfill newly supported activities without overwriting
 		// an existing activity with measurements from an older upload.
 		if replaying || source == "tcx" {
@@ -243,9 +247,6 @@ func applyImport(tx *gorm.DB, source, object string, entry incoming, target stri
 			// the normalized activity it was linked to.
 			return false, tx.Model(&link).Where(&relaySourceRow{Source: source, SourceID: entry.Key}).
 				Update("original_id", object).Error
-		}
-		if source == "zepp" {
-			return refreshZeppMetadata(tx, link, item, object)
 		}
 		target = ""
 	case !errors.Is(err, gorm.ErrRecordNotFound):
@@ -288,6 +289,23 @@ func applyImport(tx *gorm.DB, source, object string, entry incoming, target stri
 	return changed, err
 }
 
+func (link relaySourceRow) permitsZeppRefresh(item activity, object string, replaying bool) bool {
+	return link.Source == "zepp" && link.ActivityID == item.ID && (!replaying || link.OriginalID == object)
+}
+
+func (previous *activity) applyZeppMetadata(item activity) bool {
+	name := previous.DeviceName
+	if item.DeviceName != "" {
+		name = item.DeviceName
+	}
+	if previous.Source == item.Source && previous.Kind == item.Kind &&
+		previous.Title == item.Title && previous.DeviceName == name {
+		return false
+	}
+	previous.Source, previous.Kind, previous.Title, previous.DeviceName = item.Source, item.Kind, item.Title, name
+	return true
+}
+
 func refreshZeppMetadata(tx *gorm.DB, link relaySourceRow, item activity, object string) (bool, error) {
 	var row relayActivityRow
 	if err := tx.Take(&row, clause.Eq{Column: "id", Value: link.ActivityID}).Error; err != nil {
@@ -298,16 +316,18 @@ func refreshZeppMetadata(tx *gorm.DB, link relaySourceRow, item activity, object
 		return false, err
 	}
 	previous.measurements = row.measurements()
-	previous.Source = item.Source
-	if item.DeviceName != "" {
-		previous.DeviceName = item.DeviceName
+	changed := false
+	if previous.applyZeppMetadata(item) {
+		var err error
+		changed, err = upsertActivity(tx, previous)
+		if err != nil {
+			return false, err
+		}
 	}
-	previous.Kind, previous.Title = item.Kind, item.Title
-	changed, err := upsertActivity(tx, previous)
-	if err != nil {
-		return false, err
+	if object == link.OriginalID {
+		return changed, nil
 	}
-	err = tx.Model(&link).Where(&relaySourceRow{Source: link.Source, SourceID: link.SourceID}).
+	err := tx.Model(&link).Where(&relaySourceRow{Source: link.Source, SourceID: link.SourceID}).
 		Update("original_id", object).Error
 	return changed, err
 }
@@ -370,12 +390,13 @@ func findActivityAtStart(db *gorm.DB, started time.Time) (candidate, error) {
 }
 
 type previewItem struct {
-	Key       string      `json:"key"`
-	Name      string      `json:"name"`
-	Item      activity    `json:"activity"`
-	Duplicate bool        `json:"duplicate"`
-	Matches   []candidate `json:"matches"`
-	SameStart *candidate  `json:"sameStart,omitempty"`
+	Key            string      `json:"key"`
+	Name           string      `json:"name"`
+	Item           activity    `json:"activity"`
+	Duplicate      bool        `json:"duplicate"`
+	MetadataUpdate bool        `json:"metadataUpdate,omitempty"`
+	Matches        []candidate `json:"matches"`
+	SameStart      *candidate  `json:"sameStart,omitempty"`
 }
 
 func (s postgresStore) preview(ctx context.Context, files []importFile) ([]previewItem, error) {
@@ -383,16 +404,25 @@ func (s postgresStore) preview(ctx context.Context, files []importFile) ([]previ
 	out := []previewItem{}
 	seen := make(map[string]bool)
 	for _, file := range files {
+		originalID := archiveName(file.original).ID
 		for _, entry := range file.Workouts {
 			item := entry.Item
 			item.Route = nil
 			preview := previewItem{Key: entry.Key, Name: file.Name, Item: item, Duplicate: seen[entry.Key]}
 			if !preview.Duplicate {
-				err := db.Select("source_id").Where(&relaySourceRow{Source: entry.sourceOr("tcx"), SourceID: entry.Key}).Take(&relaySourceRow{}).Error
+				var link relaySourceRow
+				err := db.Select("activity_id", "source", "original_id").
+					Where(&relaySourceRow{Source: entry.sourceOr("tcx"), SourceID: entry.Key}).Take(&link).Error
 				if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
 					return nil, err
 				}
 				preview.Duplicate = err == nil
+				if preview.Duplicate && link.permitsZeppRefresh(item, originalID, false) {
+					preview.MetadataUpdate, err = previewZeppMetadata(db, link, item, originalID)
+					if err != nil {
+						return nil, err
+					}
+				}
 			}
 			seen[entry.Key] = true
 			if !preview.Duplicate {
@@ -422,6 +452,26 @@ func (s postgresStore) preview(ctx context.Context, files []importFile) ([]previ
 		}
 	}
 	return out, nil
+}
+
+func previewZeppMetadata(db *gorm.DB, link relaySourceRow, item activity, object string) (bool, error) {
+	// A previously archived version must not overwrite newer metadata.
+	if link.OriginalID != object {
+		var archived relayOriginalRow
+		err := db.Select("id").Take(&archived, clause.Eq{Column: "id", Value: object}).Error
+		if !errors.Is(err, gorm.ErrRecordNotFound) {
+			return false, err
+		}
+	}
+	var row relayActivityRow
+	if err := db.Select("data").Take(&row, clause.Eq{Column: "id", Value: link.ActivityID}).Error; err != nil {
+		return false, err
+	}
+	var previous activity
+	if err := json.Unmarshal(row.Data, &previous); err != nil {
+		return false, err
+	}
+	return previous.applyZeppMetadata(item), nil
 }
 
 func mergeCandidates(db *gorm.DB, item activity) *gorm.DB {

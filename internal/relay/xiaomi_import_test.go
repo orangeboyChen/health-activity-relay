@@ -11,6 +11,12 @@ import (
 )
 
 func TestXiaomiTCXImportAndMetadataRefresh(t *testing.T) {
+	t.Run("new archive", func(t *testing.T) { checkXiaomiTCXImportAndMetadataRefresh(t, false) })
+	t.Run("retired archive", func(t *testing.T) { checkXiaomiTCXImportAndMetadataRefresh(t, true) })
+}
+
+func checkXiaomiTCXImportAndMetadataRefresh(t *testing.T, retired bool) {
+	t.Helper()
 	config, c, _ := managedForTest(t)
 	c.OpenSetup, c.ImportLegacy = true, false
 	h, stop, err := NewManaged(t.Context(), config, c, slog.Default())
@@ -62,17 +68,39 @@ func TestXiaomiTCXImportAndMetadataRefresh(t *testing.T) {
 	if invalid.Code != http.StatusBadRequest {
 		t.Fatalf("unknown source was accepted: %s", invalid.Body)
 	}
+	enrichedID := archiveName(original{Type: "tcx", Data: []byte(enriched)}).ID
+	if retired {
+		db, closeDB, err := openPostgres(t.Context(), c.DatabaseURL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer closeDB()
+		// Model an older, correctly typed original that is no longer linked.
+		if err := db.Create(&relayOriginalReplay{ID: enrichedID}).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
 	preview := call("POST", "/admin/api/import/xiaomi/preview", enriched)
 	if !strings.Contains(preview.Body.String(), `"metadataUpdate":true`) {
 		t.Fatalf("expected an update for the original source entry: %s", preview.Body)
 	}
 	importTCX(enriched)
 
+	// A later export can omit the sport code even if its bytes are new.
+	sparse := strings.Replace(body, "<Creator>", "<Notes>Exported workout</Notes><Creator>", 1)
+	sparsePreview := call("POST", "/admin/api/import/xiaomi/preview", sparse)
+	if sparsePreview.Code != http.StatusOK || !strings.Contains(sparsePreview.Body.String(), `"duplicate":true`) ||
+		strings.Contains(sparsePreview.Body.String(), `"metadataUpdate":true`) {
+		t.Errorf("a sparse import must not downgrade a typed workout: %d %s", sparsePreview.Code, sparsePreview.Body)
+	}
+	importTCX(sparse)
+
 	var listing listedActivityPage
 	xiaomi := call("GET", "/admin/api/activities?source=xiaomi", "")
 	if xiaomi.Code != 200 || json.Unmarshal(xiaomi.Body.Bytes(), &listing) != nil || listing.Total != 1 ||
 		listing.Items[0].ID != auto.Workouts[0].Item.ID || listing.Items[0].Kind != "walk" ||
-		!strings.Contains(xiaomi.Body.String(), `"type":"xiaomi"`) {
+		!strings.Contains(xiaomi.Body.String(), `"type":"xiaomi"`) ||
+		!strings.Contains(xiaomi.Body.String(), enrichedID) {
 		t.Fatalf("Xiaomi activity list: %d %s", xiaomi.Code, xiaomi.Body)
 	}
 	var feed blogFeed

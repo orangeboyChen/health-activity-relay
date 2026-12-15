@@ -265,8 +265,8 @@ func applyImport(tx *gorm.DB, source, object string, entry incoming, target stri
 		if link.OriginalID != object {
 			candidates[link.OriginalID] = struct{}{}
 		}
-		if link.permitsTCXMetadataRefresh(item, object, replaying) {
-			return refreshTCXMetadata(tx, link, item, object)
+		if link.ownsTCXMetadata(item) {
+			return refreshTCXMetadata(tx, link, item, object, replaying && link.OriginalID != object)
 		}
 		// A replay can backfill newly supported activities without overwriting
 		// an existing activity with measurements from an older upload.
@@ -320,8 +320,21 @@ func applyImport(tx *gorm.DB, source, object string, entry incoming, target stri
 	return changed, err
 }
 
-func (link relaySourceRow) permitsTCXMetadataRefresh(item activity, object string, replaying bool) bool {
-	return (link.Source == "zepp" || link.Source == "xiaomi") && link.ActivityID == item.ID && (!replaying || link.OriginalID == object)
+func (link relaySourceRow) ownsTCXMetadata(item activity) bool {
+	return (link.Source == "zepp" || link.Source == "xiaomi") && link.ActivityID == item.ID
+}
+
+func (previous activity) acceptsTCXMetadata(item activity, archivedReplacement bool) bool {
+	if previous.Source == "xiaomi" && item.Source == "xiaomi" {
+		wasUnclassified := previous.Kind == "workout" && previous.Title == xiaomiFallbackTitle
+		isUnclassified := item.Kind == "workout" && item.Title == xiaomiFallbackTitle
+		if wasUnclassified != isUnclassified {
+			// Recover a known sport from a previously archived TCX, and keep it
+			// when a subsequent export omits the sport code.
+			return wasUnclassified
+		}
+	}
+	return !archivedReplacement
 }
 
 func (previous *activity) applyTCXMetadata(item activity) bool {
@@ -337,7 +350,7 @@ func (previous *activity) applyTCXMetadata(item activity) bool {
 	return true
 }
 
-func refreshTCXMetadata(tx *gorm.DB, link relaySourceRow, item activity, object string) (bool, error) {
+func refreshTCXMetadata(tx *gorm.DB, link relaySourceRow, item activity, object string, archivedReplacement bool) (bool, error) {
 	var row relayActivityRow
 	if err := tx.Take(&row, clause.Eq{Column: "id", Value: link.ActivityID}).Error; err != nil {
 		return false, err
@@ -345,6 +358,9 @@ func refreshTCXMetadata(tx *gorm.DB, link relaySourceRow, item activity, object 
 	var previous activity
 	if err := json.Unmarshal(row.Data, &previous); err != nil {
 		return false, err
+	}
+	if !previous.acceptsTCXMetadata(item, archivedReplacement) {
+		return false, nil
 	}
 	previous.measurements = row.measurements()
 	changed := false
@@ -448,7 +464,7 @@ func (s postgresStore) preview(ctx context.Context, files []importFile) ([]previ
 					return nil, err
 				}
 				preview.Duplicate = err == nil
-				if preview.Duplicate && link.permitsTCXMetadataRefresh(item, originalID, false) {
+				if preview.Duplicate && link.ownsTCXMetadata(item) {
 					preview.MetadataUpdate, err = previewTCXMetadata(db, link, item, originalID)
 					if err != nil {
 						return nil, err
@@ -486,15 +502,15 @@ func (s postgresStore) preview(ctx context.Context, files []importFile) ([]previ
 }
 
 func previewTCXMetadata(db *gorm.DB, link relaySourceRow, item activity, object string) (bool, error) {
-	// A previously archived version must not overwrite newer metadata.
+	archivedReplacement := false
 	if link.OriginalID != object {
 		var archived relayOriginalRow
 		err := db.Select("id").Take(&archived, clause.Eq{Column: "id", Value: object}).Error
-		if !errors.Is(err, gorm.ErrRecordNotFound) {
-			return false, err
+		archivedReplacement = err == nil
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			archivedReplacement, err = originalWasRetired(db, object)
 		}
-		retired, err := originalWasRetired(db, object)
-		if err != nil || retired {
+		if err != nil {
 			return false, err
 		}
 	}
@@ -506,7 +522,7 @@ func previewTCXMetadata(db *gorm.DB, link relaySourceRow, item activity, object 
 	if err := json.Unmarshal(row.Data, &previous); err != nil {
 		return false, err
 	}
-	return previous.applyTCXMetadata(item), nil
+	return previous.acceptsTCXMetadata(item, archivedReplacement) && previous.applyTCXMetadata(item), nil
 }
 
 func mergeCandidates(db *gorm.DB, item activity) *gorm.DB {

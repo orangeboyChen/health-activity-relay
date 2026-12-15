@@ -100,6 +100,8 @@ func (item tcxWorkout) sportKind() string {
 	return map[string]string{"running": "run", "walking": "walk", "hiking": "hike", "biking": "ride"}[sport]
 }
 
+const xiaomiFallbackTitle = "Xiaomi workout"
+
 func (item tcxWorkout) classification(source, code string) (kind, title string) {
 	kind = item.sportKind()
 	switch source {
@@ -131,7 +133,7 @@ func (item tcxWorkout) classification(source, code string) (kind, title string) 
 			return "indoor_walk", "Indoor walking"
 		}
 		if kind == "" {
-			return "workout", "Xiaomi workout"
+			return "workout", xiaomiFallbackTitle
 		}
 		return kind, item.Sport
 	case "zepp":

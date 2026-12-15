@@ -1,6 +1,8 @@
 /data/
 /coverage.out
 /health-activity-relay
+/_web/node_modules/
+/internal/relay/admin/*.js
 
 /.env
 /.env.*

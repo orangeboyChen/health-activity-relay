@@ -3,6 +3,8 @@
 data
 testdata
 coverage.out
+_web/node_modules
+internal/relay/admin/*.js
 **/*_test.go
 
 .env

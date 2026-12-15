@@ -199,7 +199,13 @@ func TestManagedActivityLifecycle(t *testing.T) {
 		}
 	}
 	check(do("GET", "/admin/", "", nil, "", ""), 200, "Activity log")
+	check(do("GET", "/admin/", "", nil, "", ""), 200, `type="module" src="/admin/app.js"`)
 	check(do("GET", "/admin/app.js", "", nil, "", ""), 200, "async function")
+	apiModule := do("GET", "/admin/api.js", "", nil, "", "")
+	check(apiModule, 200, "export async function readJSON")
+	if !strings.Contains(apiModule.Header().Get("Content-Type"), "javascript") {
+		t.Fatalf("incorrect MIME type for the compiled module: %s", apiModule.Header().Get("Content-Type"))
+	}
 	check(do("GET", "/admin/api/status", "", nil, "", ""), 200, `"enrolled":false`)
 	check(do("GET", "/admin/api/activities", "", nil, "", ""), 401, "sign in")
 	check(do("GET", "/admin/activities/smoke-run-001", "", nil, "", ""), 200, `id="route-detail"`)

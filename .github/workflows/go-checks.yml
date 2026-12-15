@@ -1,4 +1,4 @@
-name: Go and integration checks
+name: Source and integration checks
 on: workflow_call
 
 defaults:
@@ -27,6 +27,15 @@ jobs:
       - uses: actions/setup-go@v7.1.0
         with:
           go-version-file: go.mod
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.3.14"
+      - name: Check and build the TypeScript admin UI
+        working-directory: _web
+        run: |
+          bun install --frozen-lockfile
+          bun run check
+          bun run build
       - name: Ensure PostgreSQL client tools are installed
         run: |
           if ! command -v createdb || ! command -v dropdb; then
@@ -47,7 +56,6 @@ jobs:
             printf '%s\n' "$unformatted"
             exit 1
           fi
-          node --check internal/relay/admin/app.js
           python3 -B -m unittest discover -s scripts -p "test_release_version.py"
           go vet ./...
       - name: Run unit and integration tests with the race detector

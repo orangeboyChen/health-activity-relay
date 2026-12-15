@@ -1,9 +1,18 @@
+FROM oven/bun:1.3.14-alpine AS admin
+WORKDIR /src/_web
+COPY _web/package.json _web/bun.lock ./
+RUN bun install --frozen-lockfile
+COPY _web/tsconfig.json ./
+COPY _web/src ./src
+RUN bun run build
+
 FROM golang:1.25-alpine AS build
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
 COPY main.go ./
 COPY internal/relay ./internal/relay
+COPY --from=admin /src/internal/relay/admin/*.js ./internal/relay/admin/
 ENV CGO_ENABLED=0
 RUN go build -trimpath -ldflags="-s -w" -o /out/health-activity-relay . \
     && mkdir -p /out/data

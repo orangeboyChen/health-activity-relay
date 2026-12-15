@@ -19,7 +19,7 @@ import (
 	_ "time/tzdata"
 )
 
-//go:embed admin
+//go:embed admin/*.html admin/*.css admin/app.js admin/api.js
 var adminFiles embed.FS
 
 type adminService struct {
@@ -57,7 +57,7 @@ func (a *adminService) mount(root *http.ServeMux) {
 	sub.HandleFunc("GET /admin/activities/{id}", func(w http.ResponseWriter, r *http.Request) {
 		http.ServeContent(w, r, "index.html", time.Time{}, bytes.NewReader(page))
 	})
-	for _, file := range []string{"app.js", "style.css"} {
+	for _, file := range []string{"app.js", "api.js", "style.css"} {
 		sub.Handle("GET /admin/"+file, http.StripPrefix("/admin/", http.FileServerFS(files)))
 	}
 	sub.HandleFunc("GET /admin/api/status", a.status)

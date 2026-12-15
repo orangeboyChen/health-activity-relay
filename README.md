@@ -123,9 +123,12 @@ curl --fail --silent --show-error --retry 3 --max-time 30 \
 
 ## Develop and release
 
-The relay uses Go 1.25 or newer. The integration tests use PostgreSQL and RustFS.
+The relay uses Go 1.25 or newer. Bun 1.3.14 builds the TypeScript admin
+UI before Go embeds it. Docker builds the assets in a separate build stage.
+The integration tests use PostgreSQL and RustFS.
 
 ```sh
+(cd _web && bun install --frozen-lockfile && bun run check && bun run build)
 go run .
 go vet ./...
 go test -race -covermode=atomic -coverpkg=./... -coverprofile=coverage.out ./...
@@ -138,7 +141,11 @@ commands. Set `TEST_S3_ENDPOINT` to a disposable RustFS service with the
 `relay-test` / `relay-test-secret` test credentials. Tests create and remove
 their own databases and buckets.
 
-CI checks formatting, vet, race detection, and overall statement coverage of at least 90%. It also builds and smoke-tests the image on native Linux AMD64 and ARM64 runners.
+After editing `_web/src/`, rerun `bun run build` in `_web/` before starting or testing Go.
+CI runs strict TypeScript, the type-aware typescript-eslint strict and stylistic
+rules with zero allowed warnings, and a Prettier check. It also checks Go
+formatting, vet, race detection, and overall statement coverage of at least 90%,
+then builds and smoke-tests the image on native Linux AMD64 and ARM64 runners.
 
 To publish a version, open **Actions → Release → Run workflow** on the default branch. Enter a version such as `v1.2.3` or `1.2.3`, or leave the version empty and select a bump. An explicit version takes precedence over the bump.
 

@@ -202,6 +202,8 @@ func TestManagedActivityLifecycle(t *testing.T) {
 	check(do("GET", "/admin/app.js", "", nil, "", ""), 200, "async function")
 	check(do("GET", "/admin/api/status", "", nil, "", ""), 200, `"enrolled":false`)
 	check(do("GET", "/admin/api/activities", "", nil, "", ""), 401, "sign in")
+	check(do("GET", "/admin/activities/smoke-run-001", "", nil, "", ""), 200, `id="route-detail"`)
+	check(do("GET", "/admin/api/activities/smoke-run-001/route", "", nil, "", ""), 401, "sign in")
 	check(do("POST", "/admin/api/register/begin", "", nil, setupToken, "https://elsewhere.test"), 403, "unexpected request origin")
 	check(do("POST", "/admin/api/register/begin", "", nil, "incorrect", adminOrigin), 401, "administrator")
 	check(do("POST", "/admin/api/login/begin", "", nil, "", adminOrigin), 400, "could not start")
@@ -240,6 +242,13 @@ func TestManagedActivityLifecycle(t *testing.T) {
 	}
 	before := do("GET", "/admin/api/activities", "", nil, "", "", session)
 	check(before, 200, "smoke-run-001")
+	check(before, 200, `"hasRoute":true`)
+	route := do("GET", "/admin/api/activities/smoke-run-001/route", "", nil, "", "", session)
+	check(route, 200, `"route":[[`)
+	if route.Header().Get("Cache-Control") != "no-store" || !strings.Contains(route.Header().Get("Content-Security-Policy"), " https://tile.openstreetmap.org") {
+		t.Fatal("route should be private and allow the OpenStreetMap basemap")
+	}
+	check(do("GET", "/admin/api/activities/missing/route", "", nil, "", "", session), 404, "not found")
 	if err := json.Unmarshal(before.Body.Bytes(), &listing); err != nil || len(listing.Items) != 1 || len(listing.Items[0].Sources) != 1 {
 		t.Fatalf("legacy import: %s", before.Body)
 	}
@@ -278,10 +287,16 @@ func TestManagedActivityLifecycle(t *testing.T) {
 		t.Fatalf("expected one merged activity and a short run: %s", withSources.Body)
 	}
 	tcxID := listing.Items[0].Sources[1].File
+	check(do("GET", "/admin/api/activities?source=health", "", nil, "", "", session), 200, `"total":1`)
+	tcxs := do("GET", "/admin/api/activities?source=tcx&kind=run&year=2026&limit=1", "", nil, "", "", session)
+	check(tcxs, 200, `"total":2`)
+	check(tcxs, 200, "smoke-run-001")
+	check(do("GET", "/admin/api/activities?source=invalid", "", nil, "", "", session), 400, "invalid activity source")
 	check(do("GET", "/admin/api/files/"+tcxID, "", nil, "", "", session), 200, "TrainingCenterDatabase")
 	assertFeedIDs(t, h, config.ReadToken, "smoke-run-001")
 
 	check(do("DELETE", "/admin/api/activities/smoke-run-001", "", nil, "", adminOrigin, session), 204, "")
+	check(do("GET", "/admin/api/activities?source=tcx&status=deleted", "", nil, "", "", session), 200, `"total":1`)
 	check(request(h, "POST", "/ingest", config.IngestToken, "application/json", bytes.NewReader(append([]byte(" "), readFixture(t)...))), 204, "")
 	feed := export(t, h)
 	if bytes.Contains(feed, []byte("smoke-run-001")) {

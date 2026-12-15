@@ -1,6 +1,7 @@
 package relay
 
 import (
+	"bytes"
 	"embed"
 	"encoding/json"
 	"errors"
@@ -51,7 +52,11 @@ func newAdmin(store postgresStore, config ManagementConfig, logger *slog.Logger)
 func (a *adminService) mount(root *http.ServeMux) {
 	sub := http.NewServeMux()
 	files, _ := fs.Sub(adminFiles, "admin")
+	page, _ := fs.ReadFile(files, "index.html")
 	sub.Handle("GET /admin/{$}", http.StripPrefix("/admin/", http.FileServerFS(files)))
+	sub.HandleFunc("GET /admin/activities/{id}", func(w http.ResponseWriter, r *http.Request) {
+		http.ServeContent(w, r, "index.html", time.Time{}, bytes.NewReader(page))
+	})
 	for _, file := range []string{"app.js", "style.css"} {
 		sub.Handle("GET /admin/"+file, http.StripPrefix("/admin/", http.FileServerFS(files)))
 	}
@@ -62,6 +67,7 @@ func (a *adminService) mount(root *http.ServeMux) {
 	sub.HandleFunc("POST /admin/api/login/finish", a.keys.finish(false))
 	sub.HandleFunc("POST /admin/api/logout", a.keys.end)
 	sub.HandleFunc("GET /admin/api/activities", a.requireAdmin(a.activities))
+	sub.HandleFunc("GET /admin/api/activities/{id}/route", a.requireAdmin(a.activityRoute))
 	sub.HandleFunc("POST /admin/api/import/preview", a.requireAdmin(a.upload(false)))
 	sub.HandleFunc("POST /admin/api/import", a.requireAdmin(a.upload(true)))
 	sub.HandleFunc("GET /admin/api/import/{id}", a.requireAdmin(a.importStatus))
@@ -75,7 +81,8 @@ func (a *adminService) mount(root *http.ServeMux) {
 	root.Handle("/admin/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
-		w.Header().Set("Content-Security-Policy", "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+		w.Header().Set("Content-Security-Policy", "default-src 'self'; img-src 'self' https://tile.openstreetmap.org; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+		w.Header().Set("Referrer-Policy", "strict-origin-when-cross-origin")
 		if a.keys.openSetup && !strings.EqualFold(r.Host, a.host) {
 			http.Error(w, "unexpected request host", http.StatusMisdirectedRequest)
 			return
@@ -153,6 +160,33 @@ func (a *adminService) activities(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_, _ = w.Write(items)
+}
+
+func (a *adminService) activityRoute(w http.ResponseWriter, r *http.Request) {
+	var row relayActivityRow
+	err := a.store.db.WithContext(r.Context()).Select("data", "kind_override").
+		Take(&row, clause.Eq{Column: "id", Value: r.PathValue("id")}).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		a.failed(w, errNotFound)
+		return
+	}
+	if err != nil {
+		a.failed(w, err)
+		return
+	}
+	item, err := activityJSON(row)
+	if err != nil {
+		a.failed(w, err)
+		return
+	}
+	if !hasActivityRoute(item["route"]) {
+		http.Error(w, "No GPS route was recorded for this activity.", http.StatusNotFound)
+		return
+	}
+	writeJSON(w, struct {
+		Activity map[string]json.RawMessage `json:"activity"`
+		Zone     string                     `json:"timeZone"`
+	}{item, a.zone.String()})
 }
 func (a *adminService) updateActivity(flag activityFlag, value bool) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {

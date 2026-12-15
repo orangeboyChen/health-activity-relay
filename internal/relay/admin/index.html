@@ -4,8 +4,8 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Activity log</title>
-  <link rel="stylesheet" href="style.css">
-  <script src="app.js" defer></script>
+  <link rel="stylesheet" href="/admin/style.css">
+  <script src="/admin/app.js" defer></script>
 </head>
 <body>
   <header class="top">
@@ -23,6 +23,23 @@
       <button class="primary" id="login" hidden>Sign in with a passkey</button>
     </section>
     <div id="workspace" hidden>
+      <section id="route-detail" class="route-detail" hidden>
+        <a id="back-to-activities" href="/admin/">Back to activities</a>
+        <div id="route-content" hidden>
+        <h1 id="route-title"></h1>
+        <p id="route-summary"></p>
+        <figure>
+          <svg class="route-map" viewBox="0 0 800 480" role="img" aria-label="GPS route, north up">
+            <g id="route-tiles" aria-hidden="true"></g>
+            <path id="route-line"></path>
+            <circle id="route-finish" class="route-finish" r="7"></circle>
+            <circle id="route-start" class="route-start" r="7"></circle>
+          </svg>
+          <figcaption><span><i class="route-start"></i>Start</span><span><i class="route-finish"></i>Finish</span><a href="https://www.openstreetmap.org/copyright">© OpenStreetMap contributors</a></figcaption>
+        </figure>
+        </div>
+      </section>
+      <div id="activity-list" hidden>
       <section class="entry import">
         <div><h1>Import activities</h1><p>Upload Joyrun TCX files or a ZIP containing them.</p></div>
         <form id="upload">
@@ -40,6 +57,7 @@
           <div class="filters">
             <div class="filter-control"><label for="kind-filter">Type</label><select id="kind-filter"><option value="">All types</option></select></div>
             <div class="filter-control"><label for="year-filter">Year</label><select id="year-filter"><option value="">All years</option></select></div>
+            <div class="filter-control"><label for="source-filter">Source</label><select id="source-filter"><option value="">All sources</option><option value="health">Apple Health</option><option value="tcx">JoyRun</option></select></div>
             <div class="filter-control"><label for="filter">Status</label><select id="filter"><option value="active">Active</option><option value="hidden">Hidden</option><option value="deleted">Deleted</option><option value="all">All</option></select></div>
           </div>
         </div>
@@ -58,6 +76,7 @@
           </div>
         </nav>
       </section>
+      </div>
     </div>
   </main>
 </body>

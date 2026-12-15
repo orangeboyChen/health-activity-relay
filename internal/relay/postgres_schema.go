@@ -54,9 +54,9 @@ type relayOriginalRow struct {
 func (relayOriginalRow) TableName() string { return "relay_originals" }
 
 type relaySourceRow struct {
-	Source     string           `gorm:"type:text;primaryKey;index:relay_source_activity,priority:2"`
+	Source     string           `gorm:"type:text;primaryKey;index:relay_source_activity,priority:2;index:relay_source_filter,priority:1"`
 	SourceID   string           `gorm:"type:text;primaryKey;index:relay_source_activity,priority:3"`
-	ActivityID string           `gorm:"type:text;not null;index:relay_source_activity,priority:1"`
+	ActivityID string           `gorm:"type:text;not null;index:relay_source_activity,priority:1;index:relay_source_filter,priority:2"`
 	OriginalID string           `gorm:"type:text;not null"`
 	Activity   relayActivityRow `gorm:"foreignKey:ActivityID;references:ID;constraint:relay_sources_activity_id_fkey,OnDelete:NO ACTION"`
 	Original   relayOriginalRow `gorm:"foreignKey:OriginalID;references:ID;constraint:relay_sources_original_id_fkey,OnDelete:NO ACTION"`

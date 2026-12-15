@@ -55,21 +55,48 @@ type tcxWorkout struct {
 	} `xml:"Lap"`
 }
 
-func (item tcxWorkout) classification() (kind, title, source string) {
+func (item tcxWorkout) zeppType() (code string, found bool) {
+	for line := range strings.SplitSeq(item.Notes, "\n") {
+		provider, code, tagged := strings.Cut(strings.TrimSpace(line), "; sport type=")
+		if tagged && (provider == "Source: Zepp Life cloud" || provider == "Source: Zepp Life") {
+			return strings.TrimSpace(code), true
+		}
+	}
+	return "", false
+}
+
+func (item tcxWorkout) deviceName() string {
+	for line := range strings.SplitSeq(item.Notes, "\n") {
+		if name, found := strings.CutPrefix(strings.TrimSpace(line), "Device: "); found {
+			name = strings.TrimSpace(name)
+			if len(name) <= 160 && !strings.ContainsAny(name, "\t\r") {
+				return name
+			}
+		}
+	}
+	return ""
+}
+
+func (item tcxWorkout) sportKind() string {
 	sport := strings.ToLower(strings.TrimSpace(item.Sport))
-	kind = map[string]string{"running": "run", "walking": "walk", "hiking": "hike", "biking": "ride"}[sport]
-	firstLine, _, _ := strings.Cut(strings.TrimSpace(item.Notes), "\n")
-	provider, code, tagged := strings.Cut(firstLine, "; sport type=")
-	if !tagged || (provider != "Source: Zepp Life cloud" && provider != "Source: Zepp Life") {
+	return map[string]string{"running": "run", "walking": "walk", "hiking": "hike", "biking": "ride"}[sport]
+}
+
+func (item tcxWorkout) classification() (kind, title, source string) {
+	kind = item.sportKind()
+	code, tagged := item.zeppType()
+	if !tagged {
 		return kind, item.Sport, "tcx"
 	}
-	code = strings.TrimSpace(code)
 	zepp := map[string][2]string{
 		"1":  {"run", "Outdoor running"},
 		"6":  {"walk", "Outdoor walking"},
 		"8":  {"treadmill", "Treadmill"},
 		"9":  {"ride", "Outdoor cycling"},
+		"13": {"hike", "Hiking"},
 		"14": {"swim", "Pool swimming"},
+		"16": {"workout", "Workout"},
+		"17": {"workout", "Tennis"},
 	}
 	if known, ok := zepp[code]; ok {
 		return known[0], known[1], "zepp"
@@ -117,12 +144,23 @@ func parseTCX(file original) (importFile, error) {
 		if kind == "" || start.IsZero() || !validDistance || !positiveFinite(seconds) {
 			continue
 		}
-		id := source + "-" + start.Format("20060102T150405.999999999Z") + "-" + kind
+		keyKind := kind
+		if code, _ := item.zeppType(); code == "13" {
+			// Match the previous classifier so an existing import keeps its identity.
+			keyKind = item.sportKind()
+			if keyKind == "" {
+				keyKind = "workout"
+			}
+		}
+		id := source + "-" + start.Format("20060102T150405.999999999Z") + "-" + keyKind
 		normalized := activity{
-			ID: id, Kind: kind, Title: title, Date: start,
+			ID: id, Kind: kind, Title: title, Source: source, Date: start,
 			DistanceKM: metres / 1000, DurationMinutes: seconds / 60,
 			City: workoutCity(nil, route), Route: route,
 			measurements: activityMeasurements{distanceKM: metres / 1000, durationSeconds: seconds},
+		}
+		if source == "zepp" {
+			normalized.DeviceName = item.deviceName()
 		}
 		result.Workouts = append(result.Workouts, incoming{Item: normalized, Key: id, Source: source})
 	}

@@ -161,6 +161,7 @@ interface PreviewActivity {
   key: string;
   activity: ActivitySummary;
   duplicate: boolean;
+  metadataUpdate?: boolean;
   sameStart?: Candidate;
   matches: Candidate[] | null;
 }
@@ -172,6 +173,8 @@ function isPreviewActivity(value: unknown): value is PreviewActivity {
     isString(value["key"]) &&
     isSummary(value["activity"]) &&
     typeof value["duplicate"] === "boolean" &&
+    (value["metadataUpdate"] === undefined ||
+      typeof value["metadataUpdate"] === "boolean") &&
     (value["sameStart"] === undefined || isCandidate(value["sameStart"])) &&
     (value["matches"] === null || isArray(value["matches"], isCandidate))
   );

@@ -139,10 +139,10 @@ func TestManagedActivityPagesAndFilters(t *testing.T) {
 		t.Fatalf("delete: %d %s", response.Code, response.Body)
 	}
 	deleted := list("?status=deleted&kind=run&year=2026")
-	if deleted.Total != 1 || deleted.Items[0].ID != "new-a" {
-		t.Fatalf("wrong deleted selection: %+v", deleted)
+	if deleted.Total != 0 {
+		t.Fatalf("permanently deleted activity remained in the list: %+v", deleted)
 	}
-	if all := list("?status=all&kind=run"); all.Total != 4 {
+	if all := list("?status=all&kind=run"); all.Total != 3 {
 		t.Fatalf("all states: %+v", all)
 	}
 	empty := list("?kind=swim&limit=1&page=2")

@@ -66,20 +66,15 @@ func TestManagedFeedVisibilityAndBulkDelete(t *testing.T) {
 
 	send("POST", "/bulk-delete", `{"ids":["walk-slow","hike-fast","walk-slow"]}`, 204)
 	page = list("status=deleted&year=2026")
-	if page.Total != 2 {
-		t.Fatalf("expected two deleted activities: %+v", page)
+	if page.Total != 0 {
+		t.Fatalf("permanently deleted activities remained in the log: %+v", page)
 	}
 	if page := list("status=hidden"); page.Total != 0 {
 		t.Fatalf("deleted activity remained in the hidden tab: %+v", page)
 	}
 	assertFeedIDs(t, h, config.ReadToken, "hike-slow", "indoor-long", "run-fast", "yoga-cutoff", "yoga-long", "smoke-run-001")
 
-	send("POST", "/hike-fast/show", "", 409)
-	send("POST", "/hike-fast/restore", "", 204)
-	assertFeedIDs(t, h, config.ReadToken, "hike-slow", "indoor-long", "run-fast", "yoga-cutoff", "yoga-long", "smoke-run-001")
-	send("POST", "/hike-fast/show", "", 204)
-	send("POST", "/walk-slow/restore", "", 204)
-	assertFeedIDs(t, h, config.ReadToken, all...)
+	send("POST", "/hike-fast/show", "", 404)
 }
 
 func TestManagedTCXKindCorrectionSurvivesHealthReimport(t *testing.T) {

@@ -1,6 +1,7 @@
 package relay
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -17,19 +18,25 @@ import (
 type activityList struct {
 	status      string
 	kind        string
+	source      string
 	zone        *time.Location
 	from, until *time.Time
 	page, limit int
 }
 
 func parseActivityList(values url.Values, zone *time.Location) (activityList, error) {
-	f := activityList{status: values.Get("status"), kind: values.Get("kind"), zone: zone, page: 1, limit: 25}
+	f := activityList{status: values.Get("status"), kind: values.Get("kind"), source: values.Get("source"), zone: zone, page: 1, limit: 25}
 	switch f.status {
 	case "", "active":
 		f.status = "active"
 	case "deleted", "hidden", "all":
 	default:
 		return f, fmt.Errorf("invalid activity status")
+	}
+	switch f.source {
+	case "", "health", "tcx":
+	default:
+		return f, fmt.Errorf("invalid activity source")
 	}
 	for _, parameter := range []struct {
 		name    string
@@ -100,6 +107,11 @@ func (s postgresStore) list(ctx context.Context, f activityList) ([]byte, error)
 		page.Years = years
 
 		matched := scope
+		if f.source != "" {
+			linked := tx.Model(&relaySourceRow{}).Select("activity_id").
+				Where(clause.Eq{Column: "source", Value: f.source})
+			matched = matched.Where(clause.Eq{Column: "id", Value: []any{linked}})
+		}
 		if f.kind != "" {
 			matched = matched.Where(clause.Eq{Column: "kind", Value: f.kind})
 		}
@@ -180,6 +192,7 @@ func activityPageItems(tx *gorm.DB, rows []relayActivityRow) ([]map[string]json.
 		if err != nil {
 			return nil, err
 		}
+		item["hasRoute"] = json.RawMessage(strconv.FormatBool(hasActivityRoute(item["route"])))
 		delete(item, "route")
 		item["deleted"] = json.RawMessage(strconv.FormatBool(row.Deleted))
 		item["hidden"] = json.RawMessage(strconv.FormatBool(row.Hidden))
@@ -187,4 +200,14 @@ func activityPageItems(tx *gorm.DB, rows []relayActivityRow) ([]map[string]json.
 		items[i] = item
 	}
 	return items, nil
+}
+
+func hasActivityRoute(raw json.RawMessage) bool {
+	points := json.NewDecoder(bytes.NewReader(raw))
+	start, err := points.Token()
+	if err != nil || start != json.Delim('[') || !points.More() {
+		return false
+	}
+	var first point
+	return points.Decode(&first) == nil && points.More()
 }

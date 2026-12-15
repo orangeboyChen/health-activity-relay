@@ -45,6 +45,11 @@ label { display: inline-flex; align-items: center; flex-wrap: wrap; gap: .45rem;
 .filters, #pagination { display: flex; align-items: center; flex-wrap: wrap; gap: .65rem; }
 #pagination { justify-content: space-between; border-top: 1px solid var(--line); padding-block: .85rem; }
 #page-range { margin: 0; font-variant-numeric: tabular-nums; }
+.page-numbers { display: flex; flex-wrap: wrap; align-items: center; gap: .3rem; }
+.page-numbers button { min-width: 2.55rem; }
+.page-numbers [aria-current="page"] { background: var(--sage); border-color: var(--green); cursor: default; opacity: 1; }
+#page-jump { align-items: center; }
+#page-number { width: 5.25rem; }
 
 .filter-control { display: flex; align-items: center; gap: .35rem; }
 
@@ -60,6 +65,19 @@ label { display: inline-flex; align-items: center; flex-wrap: wrap; gap: .45rem;
 .activity-type-editor { display: flex; align-items: center; flex-wrap: wrap; gap: .5rem; grid-column: 1 / -1; }
 .activity-type-editor label { min-width: 0; }
 .activity-type-editor select { max-width: 100%; }
+.route-detail { max-width: 57rem; margin-inline: auto; }
+.route-detail a { color: var(--green); }
+#back-to-activities { display: inline-block; margin-bottom: 1.1rem; }
+.route-detail h1 { overflow-wrap: anywhere; }
+.route-detail figure { margin: 1rem 0 0; }
+.route-map { display: block; width: 100%; background: var(--sage); border: 1px solid var(--line); border-radius: .65rem; }
+.route-map path { fill: none; stroke: var(--green); stroke-width: 4; stroke-linecap: round; stroke-linejoin: round; vector-effect: non-scaling-stroke; }
+.route-map circle { stroke: var(--paper); stroke-width: 2; }
+.route-start { fill: var(--green); background: var(--green); }
+.route-finish { fill: var(--rust); background: var(--rust); }
+.route-detail figcaption { display: flex; flex-wrap: wrap; gap: 1rem; margin-top: .6rem; color: var(--muted); }
+.route-detail figcaption i { display: inline-block; width: .62rem; height: .62rem; margin-inline-end: .4rem; border-radius: 50%; }
+.route-detail figcaption a { margin-inline-start: auto; font-size: .85rem; }
 @media (max-width: 670px) {
   .activity-row { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
   .activity-row .activity-title, .activity-row .activity-actions { grid-column: 1 / -1; }

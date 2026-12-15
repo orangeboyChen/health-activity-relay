@@ -1,16 +1,19 @@
 const find = (id) => document.getElementById(id);
 let date = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" });
-const distance = new Intl.NumberFormat(undefined, { maximumFractionDigits: 2 });
+const whole = new Intl.NumberFormat(undefined, { maximumFractionDigits: 0 });
+const kilometers = new Intl.NumberFormat(undefined, { minimumFractionDigits: 1, maximumFractionDigits: 1 });
+const routePath = location.pathname.match(/^\/admin\/activities\/([^/]+)$/);
 let selected = [];
 let activityPage = 1;
 let pendingList;
+let pendingRoute;
 let deletingActivities = false;
 const activityCheckboxes = new Map();
 const selectedActivityIDs = new Set();
 let suggestions = new Map();
 
 async function api(path, options) {
-  const response = await fetch("api/" + path, options);
+  const response = await fetch("/admin/api/" + path, options);
   if (!response.ok) throw new Error((await response.text()).trim() || "The request failed.");
   return response.status === 204 ? null : response.json();
 }
@@ -70,7 +73,7 @@ async function passkey(register, token) {
 }
 
 function summary(item) {
-  return date.format(new Date(item.date)) + " · " + distance.format(item.distanceKm) + " km";
+  return date.format(new Date(item.date)) + " · " + kilometers.format(item.distanceKm) + " km";
 }
 
 const activityKinds = {
@@ -93,6 +96,7 @@ function activityQuery() {
     status: find("filter").value,
     kind: find("kind-filter").value,
     year: find("year-filter").value,
+    source: find("source-filter").value,
   });
 }
 
@@ -112,6 +116,8 @@ function restoreFilters() {
   const query = new URLSearchParams(location.search);
   const status = query.get("status");
   if (["active", "hidden", "deleted", "all"].includes(status)) find("filter").value = status;
+  const source = query.get("source");
+  if (source === "health" || source === "tcx") find("source-filter").value = source;
   const kind = query.get("kind");
   if (kind && Object.hasOwn(activityKinds, kind)) {
     const select = find("kind-filter");
@@ -136,7 +142,7 @@ function updateSelection() {
   find("select-page").indeterminate = count > 0 && count < total;
   find("select-page").disabled = deletingActivities;
   find("delete-selected").disabled = count === 0 || deletingActivities;
-  find("selection-count").textContent = count ? distance.format(count) + " selected" : "";
+  find("selection-count").textContent = count ? whole.format(count) + " selected" : "";
   for (const checkbox of activityCheckboxes.values()) checkbox.disabled = deletingActivities;
 }
 
@@ -155,7 +161,7 @@ async function deleteActivities(ids) {
   const count = ids.length;
   const prompt = count === 1
     ? "Delete this activity? You can restore it from Deleted."
-    : "Delete " + distance.format(count) + " selected activities? You can restore them from Deleted.";
+    : "Delete " + whole.format(count) + " selected activities? You can restore them from Deleted.";
   if (!window.confirm(prompt)) return;
   deletingActivities = true;
   updateSelection();
@@ -166,7 +172,7 @@ async function deleteActivities(ids) {
       body: JSON.stringify({ ids }),
     });
     await loadActivities();
-    feedback(count === 1 ? "Activity deleted." : distance.format(count) + " activities deleted.");
+    feedback(count === 1 ? "Activity deleted." : whole.format(count) + " activities deleted.");
   } finally {
     deletingActivities = false;
     updateSelection();
@@ -219,22 +225,47 @@ function activityTypeEditor(item, path) {
   return editor;
 }
 
+function renderPagination(page) {
+  find("pagination").hidden = page.total === 0;
+  if (!page.total) return;
+  const first = (page.page - 1) * page.limit + 1;
+  const last = first + page.items.length - 1;
+  find("page-range").textContent = whole.format(first) + "–" + whole.format(last)
+    + " of " + whole.format(page.total) + " activities";
+  find("previous-page").disabled = page.page <= 1;
+  find("next-page").disabled = page.page >= page.pages;
+  find("page-number").max = page.pages;
+  find("page-number").value = page.page;
+  const visiblePages = [...new Set([1, page.page - 1, page.page, page.page + 1, page.pages])]
+    .filter(number => number >= 1 && number <= page.pages)
+    .sort((a, b) => a - b);
+  const numbers = find("page-numbers");
+  numbers.replaceChildren();
+  for (const [index, number] of visiblePages.entries()) {
+    if (index && number > visiblePages[index - 1] + 1) {
+      const gap = node("span", "…");
+      gap.setAttribute("aria-hidden", "true");
+      numbers.append(gap);
+    }
+    const button = node("button", whole.format(number));
+    button.setAttribute("aria-label", "Page " + whole.format(number));
+    if (number === page.page) {
+      button.setAttribute("aria-current", "page");
+      button.disabled = true;
+    }
+    button.onclick = () => { void navigateActivityPage(number); };
+    numbers.append(button);
+  }
+}
+
 function renderActivities(page) {
   const visible = page.items;
-  const filtered = find("kind-filter").value || find("year-filter").value;
+  const filtered = find("kind-filter").value || find("year-filter").value || find("source-filter").value;
   find("empty").hidden = visible.length > 0;
   const emptyStatus = { deleted: "No deleted activities.", hidden: "No hidden activities." };
   find("empty").textContent = filtered ? "No activities match these filters."
     : emptyStatus[find("filter").value] ?? "No activities to show.";
-  find("pagination").hidden = page.total === 0;
-  if (page.total) {
-    const first = (page.page - 1) * page.limit + 1;
-    const last = first + visible.length - 1;
-    find("page-range").textContent = distance.format(first) + "–" + distance.format(last)
-      + " of " + distance.format(page.total) + " activities";
-  }
-  find("previous-page").disabled = page.page <= 1;
-  find("next-page").disabled = page.page >= page.pages;
+  renderPagination(page);
   find("activities").replaceChildren(...visible.map((item) => {
     const row = node("article");
     row.className = "row activity-row";
@@ -260,7 +291,15 @@ function renderActivities(page) {
       activityCheckboxes.set(item.id, checkbox);
       title.append(checkbox);
     }
-    title.append(node("strong", item.title));
+    const heading = node("strong");
+    if (item.hasRoute) {
+      const link = node("a", item.title);
+      link.href = "/admin/activities/" + encodeURIComponent(item.id) + location.search;
+      heading.append(link);
+    } else {
+      heading.textContent = item.title;
+    }
+    title.append(heading);
     if (item.hidden && !item.deleted) title.append(node("small", "Hidden"));
 
     const actions = node("div");
@@ -302,11 +341,89 @@ async function loadActivities() {
     });
     selectOptions(find("kind-filter"), page.kinds, "All types", kind => activityKinds[kind] || kind);
     selectOptions(find("year-filter"), page.years, "All years");
-    renderActivities(page);
     saveFilters();
+    renderActivities(page);
   } catch (error) {
     if (!signal.aborted) throw error;
   }
+}
+
+function drawRoute(route) {
+  const width = 800;
+  const height = 480;
+  const margin = 30;
+  const radians = Math.PI / 180;
+  let west = Infinity, east = -Infinity, north = Infinity, south = -Infinity;
+  let longitude = route[0][0];
+  let previous = longitude;
+  const points = route.map(([lng, lat]) => {
+    // Unwrap the route locally when it crosses the antimeridian.
+    longitude += ((lng - previous + 540) % 360) - 180;
+    previous = lng;
+    const x = longitude * radians;
+    const clamped = Math.max(-85.0511, Math.min(85.0511, lat));
+    const y = -Math.asinh(Math.tan(clamped * radians));
+    west = Math.min(west, x);
+    east = Math.max(east, x);
+    north = Math.min(north, y);
+    south = Math.max(south, y);
+    return [x, y];
+  });
+  const maxScale = 256 * 2 ** 18 / (2 * Math.PI);
+  const scale = Math.min((width - 2 * margin) / (east - west), (height - 2 * margin) / (south - north), maxScale);
+  const centerX = (west + east) / 2;
+  const centerY = (north + south) / 2;
+  const screenX = x => width / 2 + (x - centerX) * scale;
+  const screenY = y => height / 2 + (y - centerY) * scale;
+  const screen = points.map(([x, y]) => [
+    screenX(x).toFixed(2),
+    screenY(y).toFixed(2),
+  ]);
+  const displayScale = Math.min(1, find("route-detail").clientWidth / width);
+  const zoom = Math.max(0, Math.floor(Math.log2(scale * displayScale * 2 * Math.PI / 256)));
+  const tileCount = 2 ** zoom;
+  const tileAngle = 2 * Math.PI / tileCount;
+  const tileSize = tileAngle * scale;
+  const firstTile = (center, size) => Math.floor((center - size / (2 * scale) + Math.PI) / tileAngle);
+  const lastTile = (center, size) => Math.ceil((center + size / (2 * scale) + Math.PI) / tileAngle);
+  const tiles = document.createDocumentFragment();
+  for (let x = firstTile(centerX, width); x < lastTile(centerX, width); x++) {
+    const column = ((x % tileCount) + tileCount) % tileCount;
+    for (let y = Math.max(0, firstTile(centerY, height)); y < Math.min(tileCount, lastTile(centerY, height)); y++) {
+      const tile = document.createElementNS("http://www.w3.org/2000/svg", "image");
+      tile.setAttribute("href", `https://tile.openstreetmap.org/${zoom}/${column}/${y}.png`);
+      tile.setAttribute("x", screenX(x * tileAngle - Math.PI));
+      tile.setAttribute("y", screenY(y * tileAngle - Math.PI));
+      tile.setAttribute("width", tileSize);
+      tile.setAttribute("height", tileSize);
+      tiles.append(tile);
+    }
+  }
+  find("route-tiles").replaceChildren(tiles);
+  find("route-line").setAttribute("d", "M" + screen.map(point => point.join(",")).join("L"));
+  for (const [name, [x, y]] of [["route-start", screen[0]], ["route-finish", screen.at(-1)]]) {
+    find(name).setAttribute("cx", x);
+    find(name).setAttribute("cy", y);
+  }
+}
+
+async function loadRoute(signal) {
+  let result;
+  try {
+    result = await api("activities/" + routePath[1] + "/route", { signal });
+  } catch (error) {
+    if (signal.aborted) return;
+    throw error;
+  }
+  if (signal.aborted) return;
+  const { activity, timeZone } = result;
+  date = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short", timeZone });
+  const metrics = [summary(activity), whole.format(activity.durationMinutes) + " min"];
+  if (Number.isFinite(activity.ascentMeters)) metrics.push(whole.format(activity.ascentMeters) + " m ascent");
+  find("route-title").textContent = activity.title;
+  find("route-summary").textContent = metrics.join(" · ");
+  drawRoute(activity.route);
+  find("route-content").hidden = false;
 }
 
 function renderPreview(preview) {
@@ -353,7 +470,7 @@ function selectFiles(files) {
   selected = Array.from(files);
   find("preview").hidden = true;
   find("drop").firstChild.textContent = selected.length
-    ? distance.format(selected.length) + (selected.length === 1 ? " file selected " : " files selected ")
+    ? whole.format(selected.length) + (selected.length === 1 ? " file selected " : " files selected ")
     : "Drop files or choose files";
 }
 
@@ -386,7 +503,7 @@ find("commit").onclick = action(find("commit"), async () => {
   }
 });
 find("cancel").onclick = () => { find("preview").hidden = true; };
-for (const field of ["filter", "year-filter", "kind-filter"]) {
+for (const field of ["filter", "year-filter", "kind-filter", "source-filter"]) {
   find(field).onchange = () => {
     activityPage = 1;
     saveFilters();
@@ -394,19 +511,26 @@ for (const field of ["filter", "year-filter", "kind-filter"]) {
   };
 }
 for (const [id, delta] of [["previous-page", -1], ["next-page", 1]]) {
-  const button = find(id);
-  button.onclick = async () => {
-    const previous = activityPage;
-    activityPage += delta;
+  find(id).onclick = () => { void navigateActivityPage(activityPage + delta); };
+}
+find("page-jump").onsubmit = (event) => {
+  event.preventDefault();
+  void navigateActivityPage(find("page-number").valueAsNumber);
+};
+
+async function navigateActivityPage(page) {
+  if (!Number.isInteger(page) || page < 1 || page > Number(find("page-number").max) || page === activityPage) return;
+  const previous = activityPage;
+  activityPage = page;
+  saveFilters();
+  try {
+    await loadActivities();
+  } catch (error) {
+    activityPage = previous;
+    find("page-number").value = previous;
     saveFilters();
-    try {
-      await loadActivities();
-    } catch (error) {
-      activityPage = previous;
-      saveFilters();
-      feedback(error.message, true);
-    }
-  };
+    feedback(error.message, true);
+  }
 }
 find("enroll").onsubmit = action(find("enroll").querySelector("button"), () => passkey(true, find("token").value));
 find("login").onclick = action(find("login"), () => passkey(false));
@@ -417,15 +541,30 @@ find("logout").onclick = action(find("logout"), async () => {
 });
 
 async function start() {
+  pendingRoute?.abort();
+  pendingRoute = new AbortController();
+  const signal = pendingRoute.signal;
   const status = await api("status");
+  if (signal.aborted) return;
   find("session").hidden = !status.signedIn;
   find("logout").hidden = !status.enrolled;
   find("workspace").hidden = !status.signedIn;
   find("auth").hidden = status.signedIn;
   find("enroll").hidden = !status.canBootstrap || status.enrolled;
   find("login").hidden = !status.enrolled;
-  if (status.signedIn) await loadActivities();
+  find("activity-list").hidden = Boolean(routePath);
+  find("route-detail").hidden = !routePath || !status.signedIn;
+  find("route-content").hidden = true;
+  if (!status.signedIn) {
+    find("route-tiles").replaceChildren();
+    find("route-line").removeAttribute("d");
+  }
+  if (status.signedIn) {
+    if (routePath) await loadRoute(signal);
+    else await loadActivities();
+  }
   else if (!status.enrolled && !status.canBootstrap) feedback("Set an administrator setup token to enroll the first passkey.", true);
 }
-restoreFilters();
+if (routePath) find("back-to-activities").href = "/admin/" + location.search;
+else restoreFilters();
 start().catch((error) => feedback(error.message, true));

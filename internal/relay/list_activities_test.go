@@ -19,9 +19,10 @@ type listedActivityPage struct {
 	Years []int    `json:"years"`
 	Zone  string   `json:"timeZone"`
 	Items []struct {
-		ID     string `json:"id"`
-		Kind   string `json:"kind"`
-		Hidden bool   `json:"hidden"`
+		ID       string `json:"id"`
+		Kind     string `json:"kind"`
+		Hidden   bool   `json:"hidden"`
+		HasRoute bool   `json:"hasRoute"`
 	} `json:"items"`
 }
 
@@ -89,6 +90,13 @@ func TestManagedActivityPagesAndFilters(t *testing.T) {
 	empty := list("?kind=swim&limit=1&page=2")
 	if empty.Total != 0 || empty.Page != 1 || empty.Pages != 1 || len(empty.Items) != 0 {
 		t.Fatalf("empty page: %+v", empty)
+	}
+	yoga := list("?kind=yoga")
+	if yoga.Total != 1 || yoga.Items[0].ID != "other" || yoga.Items[0].HasRoute {
+		t.Fatalf("activity without GPS advertised a route: %+v", yoga)
+	}
+	if response := send("GET", "/other/route"); response.Code != 404 {
+		t.Fatalf("activity without GPS route returned %d: %s", response.Code, response.Body)
 	}
 	for _, filter := range []string{"?limit=101", "?page=0", "?year=old", "?status=invalid"} {
 		if resp := send("GET", filter); resp.Code != 400 {

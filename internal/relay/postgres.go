@@ -185,11 +185,9 @@ func (s postgresStore) importFiles(ctx context.Context, source string, files []i
 			if result.Error != nil {
 				return false, result.Error
 			}
-			if result.RowsAffected == 0 {
-				continue
-			}
+			replaying := result.RowsAffected == 0
 			for _, item := range file.Workouts {
-				updated, err := applyImport(tx, source, objects[index].ID, item, merges[item.Key])
+				updated, err := applyImport(tx, source, objects[index].ID, item, merges[item.Key], replaying)
 				if err != nil {
 					return false, err
 				}
@@ -213,21 +211,41 @@ func (s postgresStore) write(ctx context.Context, change func(*gorm.DB) (bool, e
 	})
 }
 
-func applyImport(tx *gorm.DB, source, object string, entry incoming, target string) (bool, error) {
+func applyImport(tx *gorm.DB, source, object string, entry incoming, target string, replaying bool) (bool, error) {
 	item := entry.Item
 	var link relaySourceRow
 	err := tx.Select("activity_id").Where(&relaySourceRow{Source: source, SourceID: entry.Key}).Take(&link).Error
 	switch {
 	case err == nil:
-		if source == "tcx" {
+		// A replay can backfill newly supported activities without overwriting
+		// an existing activity with measurements from an older upload.
+		if replaying || source == "tcx" {
 			return false, nil
 		}
-		item.ID, target = link.ActivityID, ""
+		if link.ActivityID != item.ID {
+			// A duplicate source may refresh its original file, but it does not own
+			// the normalized activity it was linked to.
+			return false, tx.Model(&link).Where(&relaySourceRow{Source: source, SourceID: entry.Key}).
+				Update("original_id", object).Error
+		}
+		target = ""
 	case !errors.Is(err, gorm.ErrRecordNotFound):
 		return false, err
 	}
 	changed := false
-	if target != "" {
+	exact, findExact := findActivityAtStart(tx, item.Date)
+	if findExact != nil && !errors.Is(findExact, gorm.ErrRecordNotFound) {
+		return false, findExact
+	}
+	if findExact == nil && exact.ID != item.ID {
+		if link.ActivityID != "" {
+			return false, nil
+		}
+		if target != "" && target != exact.ID {
+			return false, errMergeConflict
+		}
+		item.ID = exact.ID
+	} else if target != "" {
 		var match relayActivityRow
 		err := mergeCandidates(tx, item).Select("id").Take(&match, clause.Eq{Column: "id", Value: target}).Error
 		if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -280,7 +298,7 @@ func upsertActivity(tx *gorm.DB, item activity) (bool, error) {
 		kind = existing.KindOverride
 	}
 	row := relayActivityRow{
-		ID: item.ID, Data: data, Started: item.Date, Kind: kind, Distance: item.DistanceKM,
+		ID: item.ID, Data: data, Started: activityStartKey(item.Date), Kind: kind, Distance: item.DistanceKM,
 		Minutes: item.DurationMinutes, MeasuredDistanceKM: item.measurements.distanceKM,
 		MeasuredDurationSeconds: item.measurements.durationSeconds,
 	}
@@ -301,12 +319,20 @@ type candidate struct {
 	Minutes  float64   `json:"minutes"`
 }
 
+func findActivityAtStart(db *gorm.DB, started time.Time) (candidate, error) {
+	var match candidate
+	err := db.Model(&relayActivityRow{}).Select("id", "started", "distance", "minutes").
+		Take(&match, clause.Eq{Column: "started", Value: activityStartKey(started)}).Error
+	return match, err
+}
+
 type previewItem struct {
 	Key       string      `json:"key"`
 	Name      string      `json:"name"`
 	Item      activity    `json:"activity"`
 	Duplicate bool        `json:"duplicate"`
 	Matches   []candidate `json:"matches"`
+	SameStart *candidate  `json:"sameStart,omitempty"`
 }
 
 func (s postgresStore) preview(ctx context.Context, files []importFile) ([]previewItem, error) {
@@ -327,6 +353,14 @@ func (s postgresStore) preview(ctx context.Context, files []importFile) ([]previ
 			}
 			seen[entry.Key] = true
 			if !preview.Duplicate {
+				exact, err := findActivityAtStart(db, item.Date)
+				if err == nil {
+					preview.SameStart = &exact
+				} else if !errors.Is(err, gorm.ErrRecordNotFound) {
+					return nil, err
+				}
+			}
+			if !preview.Duplicate && preview.SameStart == nil {
 				if err := mergeCandidates(db, item).Select("id", "started", "distance", "minutes").Find(&preview.Matches).Error; err != nil {
 					return nil, err
 				}

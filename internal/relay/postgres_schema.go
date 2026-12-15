@@ -38,6 +38,12 @@ type relayActivityRow struct {
 
 func (relayActivityRow) TableName() string { return "relay_activities" }
 
+type uniqueActivityStart struct {
+	Started time.Time `gorm:"uniqueIndex:relay_activity_unique_start"`
+}
+
+func (uniqueActivityStart) TableName() string { return "relay_activities" }
+
 type relayOriginalRow struct {
 	ID   string `gorm:"type:text;primaryKey"`
 	Key  string `gorm:"column:object_key;type:text;not null"`
@@ -116,12 +122,52 @@ func migratePostgres(ctx context.Context, db *gorm.DB) error {
 		if err := lockRelayState(tx); err != nil {
 			return err
 		}
-		if err := tx.AutoMigrate(&relayStateRow{}, &relayActivityRow{}, &relayOriginalRow{}, &relaySourceRow{}, &relayPasskeyRow{}); err != nil {
+		if err := tx.AutoMigrate(&relayStateRow{}, &relayActivityRow{}, &relayOriginalRow{}, &relaySourceRow{}, &relayPasskeyRow{}, &relayImportJob{}); err != nil {
 			return err
 		}
 		if tx.Migrator().HasIndex(&relayActivityRow{}, "relay_activity_started") {
-			return tx.Migrator().DropIndex(&relayActivityRow{}, "relay_activity_started")
+			if err := tx.Migrator().DropIndex(&relayActivityRow{}, "relay_activity_started"); err != nil {
+				return err
+			}
 		}
-		return nil
+		return migrateUniqueStarts(tx)
 	})
+}
+
+func migrateUniqueStarts(tx *gorm.DB) error {
+	const index = "relay_activity_unique_start"
+	if tx.Migrator().HasIndex(&uniqueActivityStart{}, index) {
+		return nil
+	}
+	var rows []relayActivityRow
+	if err := tx.Select("id", "started").Order(clause.OrderBy{Columns: []clause.OrderByColumn{
+		{Column: clause.Column{Name: "started"}},
+		{Column: clause.Column{Name: "deleted"}},
+		{Column: clause.Column{Name: "hidden"}},
+		{Column: clause.Column{Name: "id"}},
+	}}).Find(&rows).Error; err != nil {
+		return err
+	}
+	var first relayActivityRow
+	changed := false
+	for _, row := range rows {
+		if !first.Started.Equal(row.Started) {
+			first = row
+			continue
+		}
+		if err := tx.Model(&relaySourceRow{}).Where(&relaySourceRow{ActivityID: row.ID}).
+			Update("activity_id", first.ID).Error; err != nil {
+			return err
+		}
+		if err := tx.Delete(&relayActivityRow{ID: row.ID}).Error; err != nil {
+			return err
+		}
+		changed = true
+	}
+	if changed {
+		if err := tx.Model(&relayStateRow{ID: relayStateID}).Update("updated_at", time.Now().UTC()).Error; err != nil {
+			return err
+		}
+	}
+	return tx.Migrator().CreateIndex(&uniqueActivityStart{}, index)
 }

@@ -15,6 +15,7 @@ type point [2]float64
 
 type city struct {
 	Name      string  `json:"name"`
+	NameEn    string  `json:"nameEn,omitempty"`
 	Longitude float64 `json:"longitude"`
 	Latitude  float64 `json:"latitude"`
 }
@@ -32,6 +33,7 @@ type activity struct {
 	AscentMeters    *float64       `json:"ascentMeters,omitempty"`
 	City            *city          `json:"city,omitempty"`
 	Place           string         `json:"place,omitempty"`
+	PlaceEn         string         `json:"placeEn,omitempty"`
 	BestEfforts     map[string]int `json:"bestEfforts,omitempty"`
 	Route           []point        `json:"route"`
 
@@ -80,6 +82,7 @@ type workout struct {
 	Route           []coordinate               `json:"route"`
 	City            json.RawMessage            `json:"city"`
 	Place           string                     `json:"place"`
+	PlaceEn         string                     `json:"placeEn"`
 	Splits          []split                    `json:"splits"`
 }
 
@@ -91,6 +94,8 @@ var workoutKinds = map[string]string{
 	"户外 徒步": "hike", "登山": "hike", "健行": "hike",
 	"Walking": "walk", "Outdoor Walk": "walk", "户外 步行": "walk", "户外步行": "walk",
 	"Indoor Walk": "indoor_walk", "Indoor Walking": "indoor_walk", "室内 步行": "indoor_walk", "室内步行": "indoor_walk",
+	"Cycling": "ride", "Outdoor Cycling": "ride", "Outdoor Cycle": "ride", "Outdoor Bike Ride": "ride",
+	"骑行": "ride", "户外骑行": "ride", "户外 骑行": "ride", "户外单车": "ride", "户外单车运动": "ride",
 	"Volleyball": "volleyball", "排球": "volleyball",
 	"Swimming": "swim", "Pool Swim": "swim", "Open Water Swim": "swim", "游泳": "swim",
 	"Traditional Strength Training": "strength", "传统力量训练": "strength",
@@ -101,7 +106,7 @@ var workoutKinds = map[string]string{
 var distanceUnits = map[string]float64{"m": 0.001, "km": 1, "mi": 1.609344}
 var elevationUnits = map[string]float64{"m": 1, "ft": 0.3048}
 
-func parseWorkouts(body []byte) ([]activity, error) {
+func workoutPayload(body []byte) (json.RawMessage, error) {
 	var document struct {
 		Data *struct {
 			Workouts json.RawMessage `json:"workouts"`
@@ -117,6 +122,14 @@ func parseWorkouts(body []byte) ([]activity, error) {
 	}
 	if len(raw) == 0 || raw[0] != '[' {
 		return nil, errors.New("expected a Workouts JSON array")
+	}
+	return raw, nil
+}
+
+func parseWorkouts(body []byte) ([]activity, error) {
+	raw, err := workoutPayload(body)
+	if err != nil {
+		return nil, err
 	}
 	var records []json.RawMessage
 	if err := json.Unmarshal(raw, &records); err != nil {
@@ -144,6 +157,8 @@ func (source workout) normalize() (activity, bool) {
 			kind = "treadmill"
 		case kind == "walk":
 			kind = "indoor_walk"
+		case kind == "ride":
+			return activity{}, false
 		}
 	}
 	id := strings.TrimSpace(source.ID)
@@ -153,7 +168,7 @@ func (source workout) normalize() (activity, bool) {
 	}
 	distance, _ := source.Distance.convert(distanceUnits)
 	track := isTrackKind(kind)
-	if track && distance <= 0 {
+	if isFootTrackKind(kind) && distance <= 0 {
 		return activity{}, false
 	}
 	result := activity{
@@ -163,6 +178,7 @@ func (source workout) normalize() (activity, bool) {
 		Temperature:     source.temperature(),
 		AirQualityIndex: source.airQuality(),
 		Place:           strings.TrimSpace(source.Place),
+		PlaceEn:         strings.TrimSpace(source.PlaceEn),
 		measurements:    activityMeasurements{distanceKM: distance, durationSeconds: source.Duration},
 	}
 	if humidity, ok := source.Humidity.convert(map[string]float64{"%": 1}); ok {
@@ -171,8 +187,11 @@ func (source workout) normalize() (activity, bool) {
 	if elevation, ok := source.Elevation.convert(elevationUnits); ok {
 		result.AscentMeters = rounded(elevation)
 	}
-	if kind == "run" {
+	switch kind {
+	case "run":
 		result.BestEfforts = bestEfforts(source.Splits)
+	case "ride":
+		result.DurationMinutes = source.Duration / 60
 	}
 	if track || kind == "swim" || kind == "indoor_walk" || kind == "treadmill" {
 		if distance < math.MaxFloat64/10000 {
@@ -192,6 +211,10 @@ func (source workout) normalize() (activity, bool) {
 }
 
 func isTrackKind(kind string) bool {
+	return kind == "ride" || isFootTrackKind(kind)
+}
+
+func isFootTrackKind(kind string) bool {
 	return kind == "run" || kind == "walk" || kind == "hike"
 }
 
@@ -273,24 +296,25 @@ var cityRegions = []struct {
 	city
 	west, south, east, north float64
 }{
-	{city{"深圳", 114.06, 22.55}, 113.74, 22.43, 114.65, 22.86},
-	{city{"香港", 114.17, 22.3}, 113.83, 22.14, 114.43, 22.42},
-	{city{"广州", 113.26, 23.13}, 112.85, 22.55, 114.07, 23.55},
-	{city{"杭州", 120.15, 30.27}, 119.32, 29.85, 120.8, 30.86},
-	{city{"上海", 121.47, 31.23}, 120.85, 30.65, 122.1, 31.88},
-	{city{"北京", 116.4, 39.9}, 115.4, 39.4, 117.6, 41.1},
-	{city{"成都", 104.07, 30.67}, 103.3, 30.2, 104.9, 31.5},
+	{city{Name: "深圳", NameEn: "Shenzhen", Longitude: 114.06, Latitude: 22.55}, 113.74, 22.43, 114.65, 22.86},
+	{city{Name: "香港", NameEn: "Hong Kong", Longitude: 114.17, Latitude: 22.3}, 113.83, 22.14, 114.43, 22.42},
+	{city{Name: "广州", NameEn: "Guangzhou", Longitude: 113.26, Latitude: 23.13}, 112.85, 22.55, 114.07, 23.55},
+	{city{Name: "杭州", NameEn: "Hangzhou", Longitude: 120.15, Latitude: 30.27}, 119.32, 29.85, 120.8, 30.86},
+	{city{Name: "上海", NameEn: "Shanghai", Longitude: 121.47, Latitude: 31.23}, 120.85, 30.65, 122.1, 31.88},
+	{city{Name: "北京", NameEn: "Beijing", Longitude: 116.4, Latitude: 39.9}, 115.4, 39.4, 117.6, 41.1},
+	{city{Name: "成都", NameEn: "Chengdu", Longitude: 104.07, Latitude: 30.67}, 103.3, 30.2, 104.9, 31.5},
 }
 
 func workoutCity(raw json.RawMessage, route []point) *city {
 	var location struct {
 		coordinate
-		Name string `json:"name"`
+		Name   string `json:"name"`
+		NameEn string `json:"nameEn"`
 	}
 	if len(raw) > 0 && raw[0] == '{' && json.Unmarshal(raw, &location) == nil {
 		p, valid := location.point()
 		if name := strings.TrimSpace(location.Name); valid && name != "" {
-			return &city{name, p[0], p[1]}
+			return &city{Name: name, NameEn: strings.TrimSpace(location.NameEn), Longitude: p[0], Latitude: p[1]}
 		}
 	}
 	if len(route) == 0 {
@@ -299,7 +323,7 @@ func workoutCity(raw json.RawMessage, route []point) *city {
 	midpoint := route[len(route)/2]
 	var label string
 	if json.Unmarshal(raw, &label) == nil && strings.TrimSpace(label) != "" {
-		return &city{strings.TrimSpace(label), midpoint[0], midpoint[1]}
+		return &city{Name: strings.TrimSpace(label), Longitude: midpoint[0], Latitude: midpoint[1]}
 	}
 	for _, region := range cityRegions {
 		if midpoint[0] >= region.west && midpoint[0] <= region.east &&

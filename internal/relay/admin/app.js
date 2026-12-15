@@ -74,7 +74,7 @@ function summary(item) {
 }
 
 const activityKinds = {
-  run: "Running", hike: "Hiking", walk: "Walking", indoor_walk: "Indoor walking",
+  run: "Running", hike: "Hiking", walk: "Walking", ride: "Outdoor cycling", indoor_walk: "Indoor walking",
   treadmill: "Treadmill", volleyball: "Volleyball", swim: "Swimming", strength: "Strength",
   yoga: "Yoga", elliptical: "Elliptical", stair: "Stair climbing",
 };
@@ -320,6 +320,8 @@ function renderPreview(preview) {
     row.append(node("strong", item.name), node("small", summary(item.activity)));
     if (item.duplicate) {
       row.append(node("small", "Already included"));
+    } else if (item.sameStart) {
+      row.append(node("small", "Same start time. File will be attached to " + summary(item.sameStart) + "."));
     } else if (item.matches?.length) {
       const label = node("label", "Possible duplicate");
       const select = node("select");
@@ -369,11 +371,19 @@ find("commit").onclick = action(find("commit"), async () => {
   const merges = Object.fromEntries(Array.from(suggestions)
     .filter(([, select]) => select.value)
     .map(([key, select]) => [key, select.value]));
-  await api("import", { method: "POST", body: formData(selected, merges) });
+  const job = await api("import", { method: "POST", body: formData(selected, merges) });
   selectFiles([]);
   find("files").value = "";
-  feedback("Import complete.");
-  await loadActivities();
+  feedback("Import queued.");
+  for (;;) {
+    await new Promise(resolve => setTimeout(resolve, 1000));
+    const status = await api("import/" + encodeURIComponent(job.id));
+    if (status.state === "pending") continue;
+    if (status.state === "failed") throw new Error(status.message || "Import failed.");
+    feedback("Import complete.");
+    await loadActivities();
+    break;
+  }
 });
 find("cancel").onclick = () => { find("preview").hidden = true; };
 for (const field of ["filter", "year-filter", "kind-filter"]) {

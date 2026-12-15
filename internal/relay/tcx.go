@@ -58,7 +58,7 @@ func parseTCX(file original) (importFile, error) {
 	result := importFile{original: file}
 	for _, item := range doc.Activities {
 		sport := strings.ToLower(strings.TrimSpace(item.Sport))
-		kind := map[string]string{"running": "run", "walking": "walk", "hiking": "hike"}[sport]
+		kind := map[string]string{"running": "run", "walking": "walk", "hiking": "hike", "biking": "ride"}[sport]
 		start := parseDate(strings.TrimSpace(item.ID))
 		var metres, seconds float64
 		var route = []point{}

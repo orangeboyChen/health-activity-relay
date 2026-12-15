@@ -60,7 +60,7 @@ func run(ctx context.Context, env func(string) string, logger *slog.Logger) erro
 			defer closeDatabase()
 		}
 	} else {
-		handler, err = relay.New(config, logger)
+		handler, err = relay.NewWithWorker(ctx, config, logger)
 	}
 	if err != nil {
 		return err

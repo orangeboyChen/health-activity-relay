@@ -1,9 +1,9 @@
 package relay
 
 const (
-	minimumTrackDistanceKM = 2
-	maxTrackPaceSeconds    = 8 * 60
-	minOtherSeconds        = 3 * 60
+	minimumTrackDistanceKM  = 2
+	maxRunningPaceSeconds   = 8 * 60
+	minOtherDurationSeconds = 60
 )
 
 type feedStatus int
@@ -34,17 +34,17 @@ func classifyForFeed(kind string, distanceKM, minutes float64, measured activity
 	if measured.durationSeconds == 0 {
 		measured.durationSeconds = minutes * 60
 	}
-	if isTrackKind(kind) {
+	if isFootTrackKind(kind) {
 		if measured.distanceKM == 0 {
 			measured.distanceKM = distanceKM
 		}
-		if measured.distanceKM < minimumTrackDistanceKM {
+		if measured.distanceKM <= minimumTrackDistanceKM {
 			return feedShortDistance
 		}
-		if measured.durationSeconds >= maxTrackPaceSeconds*measured.distanceKM {
+		if kind == "run" && measured.durationSeconds >= maxRunningPaceSeconds*measured.distanceKM {
 			return feedSlowPace
 		}
-	} else if measured.durationSeconds <= minOtherSeconds {
+	} else if measured.durationSeconds < minOtherDurationSeconds {
 		return feedShortDuration
 	}
 	return feedIncluded
@@ -60,7 +60,7 @@ func feedMetrics(kind string, distanceKM, minutes float64, measured activityMeas
 	if classifyForFeed(kind, distanceKM, minutes, activityMeasurements{}) == feedIncluded {
 		return distanceKM, minutes
 	}
-	if isTrackKind(kind) && measured.distanceKM > 0 {
+	if isFootTrackKind(kind) && measured.distanceKM > 0 {
 		distanceKM = measured.distanceKM
 	}
 	if measured.durationSeconds > 0 {

@@ -65,6 +65,7 @@ func TestPostgresMigratesPopulatedTablesAndIndexes(t *testing.T) {
 	}
 	activityIndexes := map[string]string{
 		"relay_activity_timeline":             "(started DESC, id)",
+		"relay_activity_unique_start":         "(started)",
 		"relay_activity_status_timeline":      "(deleted, started DESC, id)",
 		"relay_activity_kind_status_timeline": "(kind, deleted, started DESC, id)",
 	}

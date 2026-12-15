@@ -30,19 +30,23 @@ const feedBoundaryWorkouts = `{"workouts":[
 func assertFeedIDs(t *testing.T, h http.Handler, token string, want ...string) {
 	t.Helper()
 	response := request(h, "GET", "/activities.json", token, "", nil)
-	var feed activityFeed
+	var feed blogFeed
 	if response.Code != 200 || json.Unmarshal(response.Body.Bytes(), &feed) != nil {
 		t.Fatalf("unexpected feed: %d %s", response.Code, response.Body)
 	}
 	got := make([]string, 0, len(feed.Activities))
-	for _, item := range feed.Activities {
+	for index, item := range feed.Activities {
 		got = append(got, item.ID)
-		if item.feedStatus() != feedIncluded {
+		if index < len(want) && classifyRecordForFeed(want[index], item.Kind, item.DistanceKM, item.DurationMinutes, activityMeasurements{}) != feedIncluded {
 			t.Errorf("exported measurements do not meet the filter: %+v", item)
 		}
 	}
-	if !slices.Equal(got, want) {
-		t.Fatalf("exported IDs %v, want %v", got, want)
+	expected := make([]string, 0, len(want))
+	for _, id := range want {
+		expected = append(expected, blogActivityID([]byte("writer"), id))
+	}
+	if !slices.Equal(got, expected) {
+		t.Fatalf("exported IDs %v, want %v for %v", got, expected, want)
 	}
 }
 
@@ -57,10 +61,10 @@ func TestFilesystemFeedFiltersAndLogs(t *testing.T) {
 	if result := request(h, "POST", "/ingest", config.IngestToken, "application/json", strings.NewReader(feedBoundaryWorkouts)); result.Code != 204 {
 		t.Fatalf("ingest returned %d: %s", result.Code, result.Body)
 	}
-	want := []string{"hike-fast", "hike-slow", "indoor-long", "run-fast", "walk-slow", "yoga-cutoff", "yoga-long"}
+	want := []string{"hike-cutoff", "hike-fast", "hike-slow", "indoor-long", "run-distance-cutoff", "run-fast", "walk-cutoff", "walk-slow", "yoga-cutoff", "yoga-long"}
 	assertFeedIDs(t, h, config.ReadToken, want...)
 	logs := logBytes.String()
-	for _, field := range []string{`"published":7`, `"distance_filtered":5`, `"pace_filtered":1`, `"duration_filtered":1`, `"msg":"workout upload processed"`} {
+	for _, field := range []string{`"published":10`, `"distance_filtered":2`, `"pace_filtered":1`, `"duration_filtered":1`, `"msg":"workout upload processed"`} {
 		if !strings.Contains(logs, field) {
 			t.Errorf("missing summary field %s in %s", field, logs)
 		}
@@ -109,7 +113,7 @@ func TestOutdoorCyclingFeed(t *testing.T) {
 		t.Fatalf("ingest returned %d: %s", result.Code, result.Body)
 	}
 	assertFeedIDs(t, h, config.ReadToken, "outdoor-ride", "outdoor-run")
-	var feed activityFeed
+	var feed blogFeed
 	if err := json.Unmarshal(export(t, h), &feed); err != nil {
 		t.Fatal(err)
 	}

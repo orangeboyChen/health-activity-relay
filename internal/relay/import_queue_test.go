@@ -60,7 +60,9 @@ func TestDiskWorkerProcessesRecoveredUpload(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	eventually(t, func() bool { return bytes.Contains(export(t, h), []byte("smoke-run-001")) })
+	eventually(t, func() bool {
+		return bytes.Contains(export(t, h), []byte(blogActivityID([]byte("writer"), "smoke-run-001")))
+	})
 	if result := request(h, "POST", "/ingest", config.IngestToken, "application/json", strings.NewReader("{}")); result.Code != http.StatusBadRequest {
 		t.Fatalf("invalid upload returned %d", result.Code)
 	}
@@ -88,7 +90,7 @@ func TestExistingZeppActivityRefreshesMetadata(t *testing.T) {
 	}
 	store := postgresStore{db: db, archive: archive}
 	body := zeppTCX("Walking", "13", 540)
-	legacy, err := parseTCX(original{Name: "old.tcx", Data: []byte(body)})
+	legacy, err := parseTCX(original{Name: "old.tcx", Data: []byte(body)}, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -98,7 +100,7 @@ func TestExistingZeppActivityRefreshesMetadata(t *testing.T) {
 	}
 	updated, err := parseTCX(original{
 		Name: "updated.tcx", Data: []byte(strings.Replace(body, "</Notes>", "\nDevice: Example watch</Notes>", 1)),
-	})
+	}, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -179,9 +181,9 @@ func TestManagedWorkerRecoversHealthAndTracksTCX(t *testing.T) {
 		t.Fatal(err)
 	}
 	eventually(t, func() bool { return readStatus("/admin/api/import/"+movedID) == importDone })
-	var unchanged activityFeed
+	var unchanged blogFeed
 	if err := json.Unmarshal(export(t, h), &unchanged); err != nil || len(unchanged.Activities) != 1 ||
-		unchanged.Activities[0].Kind != "run" || unchanged.Activities[0].Date.Format(time.RFC3339) != "2026-03-03T23:00:00Z" {
+		unchanged.Activities[0].Kind != "run" || unchanged.Activities[0].Date != "2026-03-04" {
 		t.Fatalf("replayed alias overwrote the canonical activity: %+v, %v", unchanged, err)
 	}
 	var alias relaySourceRow
@@ -307,7 +309,7 @@ func TestManagedUploadSurvivesRepeatedArchiveFailures(t *testing.T) {
 	if err := db.Take(&job).Error; err != nil || job.State != importDone {
 		t.Fatalf("recovered job: %+v, %v", job, err)
 	}
-	if !bytes.Contains(export(t, handler), []byte("retried-upload")) {
+	if !bytes.Contains(export(t, handler), []byte(blogActivityID([]byte("writer"), "retried-upload"))) {
 		t.Fatal("recovered activity was not published")
 	}
 	for item := range archive.client.ListObjects(ctx, c.Bucket, minio.ListObjectsOptions{Prefix: "pending/"}) {
@@ -404,5 +406,7 @@ func TestManagedUploadRespondsBeforeActivityStoreUnlocks(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer stopRestarted()
-	eventually(t, func() bool { return bytes.Contains(export(t, restarted), []byte("queued-only")) })
+	eventually(t, func() bool {
+		return bytes.Contains(export(t, restarted), []byte(blogActivityID([]byte("writer"), "queued-only")))
+	})
 }

@@ -71,7 +71,7 @@ type feedRepository interface {
 }
 
 func relayMux(config Config, logger *slog.Logger, source feedRepository, queues ...enqueueImport) *http.ServeMux {
-	r := receiver{store: source, logger: logger, maxBodyBytes: config.MaxBodyBytes}
+	r := receiver{store: source, logger: logger, maxBodyBytes: config.MaxBodyBytes, activityIDKey: []byte(config.IngestToken)}
 	if len(queues) != 0 {
 		r.enqueue = queues[0]
 	}
@@ -105,10 +105,11 @@ func authorize(secret string, next http.HandlerFunc) http.HandlerFunc {
 }
 
 type receiver struct {
-	store        feedRepository
-	logger       *slog.Logger
-	maxBodyBytes int64
-	enqueue      enqueueImport
+	store         feedRepository
+	logger        *slog.Logger
+	maxBodyBytes  int64
+	activityIDKey []byte
+	enqueue       enqueueImport
 }
 
 func (r receiver) ingest(w http.ResponseWriter, request *http.Request) {
@@ -163,8 +164,14 @@ func (r receiver) activities(w http.ResponseWriter, request *http.Request) {
 		http.Error(w, "could not load activities", http.StatusServiceUnavailable)
 		return
 	}
+	body, err := blogFeedJSON(current.body, r.activityIDKey)
+	if err != nil {
+		r.logger.Error("could not prepare activity feed")
+		http.Error(w, "could not load activities", http.StatusServiceUnavailable)
+		return
+	}
 	w.Header().Set("Content-Type", "application/json")
-	if _, err := w.Write(current.body); err != nil {
+	if _, err := w.Write(body); err != nil {
 		r.logger.WarnContext(request.Context(), "could not send activity export", "error", err)
 		return
 	}

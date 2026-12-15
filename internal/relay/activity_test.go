@@ -119,12 +119,12 @@ func TestFeedKeepsOneActivityPerStartAndOrdersByDate(t *testing.T) {
 	if response.Code != 204 {
 		t.Fatalf("upload returned %d: %s", response.Code, response.Body)
 	}
-	var snapshot activityFeed
+	var snapshot blogFeed
 	if err := json.Unmarshal(export(t, handler), &snapshot); err != nil {
 		t.Fatal(err)
 	}
 	activities := snapshot.Activities
-	if len(activities) != 2 || activities[0].ID != "z" || activities[1].ID != "older" {
+	if len(activities) != 2 || activities[0].ID != blogActivityID([]byte("writer"), "z") || activities[1].ID != blogActivityID([]byte("writer"), "older") {
 		t.Fatalf("unexpected activity order: %+v", activities)
 	}
 }

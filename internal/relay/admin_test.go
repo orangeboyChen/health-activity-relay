@@ -325,7 +325,7 @@ func TestManagedActivityLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer closeDB()
-	if !bytes.Contains(export(t, restarted), []byte("smoke-run-001")) {
+	if !bytes.Contains(export(t, restarted), []byte(blogActivityID([]byte("writer"), "smoke-run-001"))) {
 		t.Fatal("managed feed did not survive restart")
 	}
 }

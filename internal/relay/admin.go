@@ -70,6 +70,8 @@ func (a *adminService) mount(root *http.ServeMux) {
 	sub.HandleFunc("GET /admin/api/activities/{id}/route", a.requireAdmin(a.activityRoute))
 	sub.HandleFunc("POST /admin/api/import/preview", a.requireAdmin(a.upload(false)))
 	sub.HandleFunc("POST /admin/api/import", a.requireAdmin(a.upload(true)))
+	sub.HandleFunc("POST /admin/api/import/{source}/preview", a.requireAdmin(a.upload(false)))
+	sub.HandleFunc("POST /admin/api/import/{source}", a.requireAdmin(a.upload(true)))
 	sub.HandleFunc("GET /admin/api/import/{id}", a.requireAdmin(a.importStatus))
 	sub.HandleFunc("DELETE /admin/api/activities/{id}", a.requireAdmin(func(w http.ResponseWriter, r *http.Request) {
 		a.deleteActivities(w, r, []string{r.PathValue("id")})
@@ -262,11 +264,11 @@ type fileProblem struct {
 
 var errInvalidTCXImport = errors.New("the upload does not contain a valid TCX activity")
 
-func parseImportedTCX(files []original) ([]importFile, []fileProblem) {
+func parseImportedTCX(files []original, source string) ([]importFile, []fileProblem) {
 	ready := []importFile{}
 	problems := []fileProblem{}
 	for _, file := range files {
-		imported, err := parseTCX(file)
+		imported, err := parseTCX(file, source)
 		if err != nil {
 			problems = append(problems, fileProblem{file.Name, err.Error()})
 			continue
@@ -290,7 +292,7 @@ func (a *adminService) importStatus(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, status)
 }
 
-func (a *adminService) enqueueTCX(w http.ResponseWriter, r *http.Request) {
+func (a *adminService) enqueueTCX(w http.ResponseWriter, r *http.Request, source string) {
 	contentType := r.Header.Get("Content-Type")
 	mediaType, params, err := mime.ParseMediaType(contentType)
 	if err != nil || mediaType != "multipart/form-data" || params["boundary"] == "" {
@@ -305,7 +307,7 @@ func (a *adminService) enqueueTCX(w http.ResponseWriter, r *http.Request) {
 	case err != nil:
 		http.Error(w, "could not read upload", http.StatusBadRequest)
 	default:
-		id, err := a.enqueue(r.Context(), importRequest{Source: "tcx", ContentType: contentType, Limit: a.limit}, body)
+		id, err := a.enqueue(r.Context(), importRequest{Source: source, ContentType: contentType, Limit: a.limit}, body)
 		if err != nil {
 			a.failed(w, err)
 			return
@@ -319,8 +321,17 @@ func (a *adminService) enqueueTCX(w http.ResponseWriter, r *http.Request) {
 
 func (a *adminService) upload(commit bool) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		source := r.PathValue("source")
+		switch source {
+		case "":
+			source = "tcx"
+		case "xiaomi", "zepp":
+		default:
+			http.Error(w, "invalid import source", http.StatusBadRequest)
+			return
+		}
 		if commit && a.enqueue != nil {
-			a.enqueueTCX(w, r)
+			a.enqueueTCX(w, r, source)
 			return
 		}
 		started := time.Now()
@@ -334,13 +345,13 @@ func (a *adminService) upload(commit bool) http.HandlerFunc {
 			}
 			return
 		}
-		ready, problems := parseImportedTCX(files)
+		ready, problems := parseImportedTCX(files, source)
 		if commit {
 			if len(ready) == 0 {
 				http.Error(w, errInvalidTCXImport.Error(), 400)
 				return
 			}
-			if err := a.store.importFiles(r.Context(), "tcx", ready, merges); err != nil {
+			if err := a.store.importFiles(r.Context(), source, ready, merges); err != nil {
 				a.failed(w, err)
 				return
 			}

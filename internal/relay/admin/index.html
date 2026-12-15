@@ -41,8 +41,9 @@
       </section>
       <div id="activity-list" hidden>
       <section class="entry import">
-        <div><h1>Import activities</h1><p>Upload a Zepp Life TCX export or individual TCX files.</p></div>
+        <div><h1>Import activities</h1><p>Upload individual TCX files or a ZIP containing TCX files.</p></div>
         <form id="upload">
+          <div class="filter-control"><label for="import-source">Import source</label><select id="import-source"><option value="">Detect automatically</option><option value="xiaomi">Xiaomi Mi Fitness</option><option value="zepp">Zepp Life</option></select></div>
           <label class="drop" id="drop"><span id="file-label">Drop files or choose files</span><input id="files" type="file" accept=".tcx,.zip" multiple></label>
           <button class="primary" id="preview-button">Preview import</button>
         </form>
@@ -57,7 +58,7 @@
           <div class="filters">
             <div class="filter-control"><label for="kind-filter">Type</label><select id="kind-filter"><option value="">All types</option></select></div>
             <div class="filter-control"><label for="year-filter">Year</label><select id="year-filter"><option value="">All years</option></select></div>
-            <div class="filter-control"><label for="source-filter">Source</label><select id="source-filter"><option value="">All sources</option><option value="health">Apple Health</option><option value="zepp">Zepp Life</option><option value="tcx">JoyRun</option></select></div>
+            <div class="filter-control"><label for="source-filter">Source</label><select id="source-filter"><option value="">All sources</option><option value="health">Apple Health</option><option value="xiaomi">Xiaomi Mi Fitness</option><option value="zepp">Zepp Life</option><option value="tcx">JoyRun</option></select></div>
             <div class="filter-control"><label for="filter">Status</label><select id="filter"><option value="active">Active</option><option value="hidden">Hidden</option><option value="all">All</option></select></div>
           </div>
         </div>

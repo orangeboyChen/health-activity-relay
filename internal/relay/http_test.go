@@ -63,7 +63,7 @@ func export(t *testing.T, handler http.Handler) []byte {
 func TestIngestExportAndRestart(t *testing.T) {
 	config := testConfig(t)
 	handler := testHandler(t, config)
-	if empty := string(export(t, handler)); empty != `{"updatedAt":null,"activities":[]}` {
+	if empty := string(export(t, handler)); empty != `{"activities":[]}` {
 		t.Fatalf("unexpected initial feed: %s", empty)
 	}
 	body := readFixture(t)
@@ -77,15 +77,15 @@ func TestIngestExportAndRestart(t *testing.T) {
 
 	upload(body)
 	initial := export(t, handler)
-	var feed activityFeed
+	var feed blogFeed
 	if err := json.Unmarshal(initial, &feed); err != nil {
 		t.Fatal(err)
 	}
-	if feed.UpdatedAt == nil || len(feed.Activities) != 1 {
+	if len(feed.Activities) != 1 {
 		t.Fatalf("invalid feed: %s", initial)
 	}
 	item := feed.Activities[0]
-	if item.ID != "smoke-run-001" || item.Date.Format("2006-01-02 15:04") != "2026-03-03 23:00" ||
+	if item.ID != blogActivityID([]byte("writer"), "smoke-run-001") || item.Date != "2026-03-04" || item.DayOrder != 1 ||
 		item.DurationMinutes != 30 || len(item.Route) != 2 || item.Route[0] != (point{114.061, 22.551}) {
 		t.Fatalf("incorrect normalization: %+v", item)
 	}
@@ -215,7 +215,7 @@ func TestConcurrentUploadsAndReads(t *testing.T) {
 		})
 	}
 	group.Wait()
-	var feed activityFeed
+	var feed blogFeed
 	if err := json.Unmarshal(export(t, handler), &feed); err != nil || len(feed.Activities) != 1 {
 		t.Fatalf("expected one activity after concurrent duplicate uploads: %v %+v", err, feed)
 	}

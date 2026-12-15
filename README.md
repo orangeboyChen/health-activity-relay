@@ -128,9 +128,7 @@ UI before Go embeds it. Docker builds the assets in a separate build stage.
 The integration tests use PostgreSQL and RustFS.
 
 ```sh
-bun --cwd _web install --frozen-lockfile
-bun --cwd _web run check
-bun --cwd _web run build
+(cd _web && bun install --frozen-lockfile && bun run check && bun run build)
 go run .
 go vet ./...
 go test -race -covermode=atomic -coverpkg=./... -coverprofile=coverage.out ./...
@@ -143,7 +141,7 @@ commands. Set `TEST_S3_ENDPOINT` to a disposable RustFS service with the
 `relay-test` / `relay-test-secret` test credentials. Tests create and remove
 their own databases and buckets.
 
-After editing `_web/src/`, rerun `bun --cwd _web run build` before starting or testing Go.
+After editing `_web/src/`, rerun `bun run build` in `_web/` before starting or testing Go.
 CI runs strict TypeScript, the type-aware typescript-eslint strict and stylistic
 rules with zero allowed warnings, and a Prettier check. It also checks Go
 formatting, vet, race detection, and overall statement coverage of at least 90%,

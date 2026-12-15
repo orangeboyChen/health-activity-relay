@@ -34,7 +34,7 @@ func parseActivityList(values url.Values, zone *time.Location) (activityList, er
 		return f, fmt.Errorf("invalid activity status")
 	}
 	switch f.source {
-	case "", "health", "tcx":
+	case "", "health", "tcx", "zepp":
 	default:
 		return f, fmt.Errorf("invalid activity source")
 	}

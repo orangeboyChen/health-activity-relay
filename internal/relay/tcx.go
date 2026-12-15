@@ -17,8 +17,16 @@ type original struct {
 }
 
 type incoming struct {
-	Item activity
-	Key  string
+	Item   activity
+	Key    string
+	Source string
+}
+
+func (entry incoming) sourceOr(source string) string {
+	if entry.Source != "" {
+		return entry.Source
+	}
+	return source
 }
 
 type importFile struct {
@@ -36,6 +44,7 @@ type tcxTrackpoint struct {
 type tcxWorkout struct {
 	ID    string `xml:"Id"`
 	Sport string `xml:"Sport,attr"`
+	Notes string `xml:"Notes"`
 	Laps  []struct {
 		Start    string  `xml:"StartTime,attr"`
 		Distance float64 `xml:"DistanceMeters"`
@@ -44,6 +53,34 @@ type tcxWorkout struct {
 			Points []tcxTrackpoint `xml:"Trackpoint"`
 		} `xml:"Track"`
 	} `xml:"Lap"`
+}
+
+func (item tcxWorkout) classification() (kind, title, source string) {
+	sport := strings.ToLower(strings.TrimSpace(item.Sport))
+	kind = map[string]string{"running": "run", "walking": "walk", "hiking": "hike", "biking": "ride"}[sport]
+	firstLine, _, _ := strings.Cut(strings.TrimSpace(item.Notes), "\n")
+	provider, code, tagged := strings.Cut(firstLine, "; sport type=")
+	if !tagged || (provider != "Source: Zepp Life cloud" && provider != "Source: Zepp Life") {
+		return kind, item.Sport, "tcx"
+	}
+	code = strings.TrimSpace(code)
+	zepp := map[string][2]string{
+		"1":  {"run", "Outdoor running"},
+		"6":  {"walk", "Outdoor walking"},
+		"8":  {"treadmill", "Treadmill"},
+		"9":  {"ride", "Outdoor cycling"},
+		"14": {"swim", "Pool swimming"},
+	}
+	if known, ok := zepp[code]; ok {
+		return known[0], known[1], "zepp"
+	}
+	if kind != "" {
+		return kind, item.Sport, "zepp"
+	}
+	if len(code) == 0 || len(code) > 3 || strings.Trim(code, "0123456789") != "" {
+		return "workout", "Zepp Life workout", "zepp"
+	}
+	return "workout", "Zepp Life workout (type " + code + ")", "zepp"
 }
 
 func parseTCX(file original) (importFile, error) {
@@ -57,8 +94,7 @@ func parseTCX(file original) (importFile, error) {
 	file.Type = "tcx"
 	result := importFile{original: file}
 	for _, item := range doc.Activities {
-		sport := strings.ToLower(strings.TrimSpace(item.Sport))
-		kind := map[string]string{"running": "run", "walking": "walk", "hiking": "hike", "biking": "ride"}[sport]
+		kind, title, source := item.classification()
 		start := parseDate(strings.TrimSpace(item.ID))
 		var metres, seconds float64
 		var route = []point{}
@@ -77,17 +113,18 @@ func parseTCX(file original) (importFile, error) {
 				}
 			}
 		}
-		if kind == "" || start.IsZero() || !positiveFinite(metres) || !positiveFinite(seconds) {
+		validDistance := positiveFinite(metres) || (source == "zepp" && metres == 0 && !isFootTrackKind(kind))
+		if kind == "" || start.IsZero() || !validDistance || !positiveFinite(seconds) {
 			continue
 		}
-		id := "tcx-" + start.Format("20060102T150405.999999999Z") + "-" + kind
+		id := source + "-" + start.Format("20060102T150405.999999999Z") + "-" + kind
 		normalized := activity{
-			ID: id, Kind: kind, Title: item.Sport, Date: start,
+			ID: id, Kind: kind, Title: title, Date: start,
 			DistanceKM: metres / 1000, DurationMinutes: seconds / 60,
 			City: workoutCity(nil, route), Route: route,
 			measurements: activityMeasurements{distanceKM: metres / 1000, durationSeconds: seconds},
 		}
-		result.Workouts = append(result.Workouts, incoming{Item: normalized, Key: id})
+		result.Workouts = append(result.Workouts, incoming{Item: normalized, Key: id, Source: source})
 	}
 	if len(result.Workouts) == 0 {
 		return importFile{}, errors.New("no supported activities with a start time, distance and duration")
@@ -118,6 +155,7 @@ func collectTCX(name string, data []byte, remaining *int64, out *[]original) err
 	if err != nil {
 		return errors.New("invalid ZIP archive")
 	}
+	initialCount := len(*out)
 	for _, member := range z.File {
 		if member.FileInfo().IsDir() || strings.HasPrefix(member.Name, "__MACOSX/") ||
 			strings.HasPrefix(path.Base(member.Name), ".") || !strings.EqualFold(path.Ext(member.Name), ".tcx") {
@@ -138,6 +176,9 @@ func collectTCX(name string, data []byte, remaining *int64, out *[]original) err
 		if err := collectTCX(member.Name, content, remaining, out); err != nil {
 			return err
 		}
+	}
+	if len(*out) == initialCount {
+		return errors.New("ZIP archive does not contain TCX files")
 	}
 	return nil
 }

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"mime/multipart"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -88,6 +89,53 @@ func TestTCXParsing(t *testing.T) {
 				t.Fatalf("%+v", item)
 			}
 		})
+	}
+}
+
+func zeppTCX(sport, code string, distance int) string {
+	return strings.NewReplacer(
+		`Sport="Running"`, `Sport="`+sport+`"`,
+		"4990", strconv.Itoa(distance),
+		"</Lap></Activity>", "</Lap><Notes>Source: Zepp Life cloud; sport type="+code+"</Notes></Activity>",
+	).Replace(sampleTCX)
+}
+
+func TestZeppLifeClassification(t *testing.T) {
+	for _, tc := range []struct {
+		sport, code, kind, title string
+		distance                 int
+	}{
+		{"Running", "1", "run", "Outdoor running", 4990},
+		{"Other", "6", "walk", "Outdoor walking", 4990},
+		{"Running", "8", "treadmill", "Treadmill", 4990},
+		{"Biking", "9", "ride", "Outdoor cycling", 4990},
+		{"Other", "14", "swim", "Pool swimming", 500},
+		{"Other", "16", "workout", "Zepp Life workout (type 16)", 0},
+		{"Other", "", "workout", "Zepp Life workout", 0},
+		{"Hiking", "42", "hike", "Hiking", 5000},
+	} {
+		t.Run(tc.code, func(t *testing.T) {
+			body := zeppTCX(tc.sport, tc.code, tc.distance)
+			imported, err := parseTCX(original{Name: "zepp.tcx", Data: []byte(body)})
+			if err != nil || len(imported.Workouts) != 1 {
+				t.Fatalf("Zepp import: %+v %v", imported.Workouts, err)
+			}
+			item := imported.Workouts[0]
+			if item.Source != "zepp" || item.Item.Kind != tc.kind || item.Item.Title != tc.title ||
+				item.Item.DistanceKM != float64(tc.distance)/1000 || item.Item.DurationMinutes != 1801.0/60 ||
+				len(item.Item.Route) != 2 {
+				t.Fatalf("incorrect Zepp activity: %+v", item)
+			}
+		})
+	}
+}
+
+func TestImportArchiveRequiresTCX(t *testing.T) {
+	remaining := int64(5000)
+	files := []original{}
+	err := collectTCX("official.zip", tcxZIP(t, "SPORT/Sport.csv", []byte("type,distance")), &remaining, &files)
+	if err == nil || !strings.Contains(err.Error(), "does not contain TCX") {
+		t.Fatalf("CSV archive returned %v", err)
 	}
 }
 func TestImportMultipartAndLimits(t *testing.T) {

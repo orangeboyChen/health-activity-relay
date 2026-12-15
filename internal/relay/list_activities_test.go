@@ -4,11 +4,69 @@ import (
 	"bytes"
 	"encoding/json"
 	"log/slog"
+	"net/http"
 	"net/http/httptest"
 	"reflect"
 	"strings"
 	"testing"
 )
+
+func TestZeppLifeArchiveUsesDistinctSource(t *testing.T) {
+	config, c, _ := managedForTest(t)
+	c.OpenSetup, c.ImportLegacy = true, false
+	h, stop, err := NewManaged(t.Context(), config, c, slog.Default())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stop()
+	zip := tcxZIP(t, "zepp.tcx", []byte(zeppTCX("Other", "17", 0)))
+	api := func(method, path string, body *bytes.Buffer, contentType string) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequest(method, adminOrigin+path, body)
+		req.Header.Set("Origin", adminOrigin)
+		req.Header.Set("Content-Type", contentType)
+		out := httptest.NewRecorder()
+		h.ServeHTTP(out, req)
+		return out
+	}
+	get := func(path string) *httptest.ResponseRecorder {
+		return api("GET", path, new(bytes.Buffer), "")
+	}
+	sendArchive := func(path string) *httptest.ResponseRecorder {
+		t.Helper()
+		content, body := uploadForm(t, "import", "Zepp-Life-TCX.zip", zip, "")
+		return api("POST", path, body, content)
+	}
+	queued := sendArchive("/admin/api/import")
+	if queued.Code != http.StatusAccepted {
+		t.Fatalf("queue returned %d: %s", queued.Code, queued.Body)
+	}
+	eventually(t, func() bool {
+		status := get(queued.Header().Get("Location"))
+		return status.Code == http.StatusOK && strings.Contains(status.Body.String(), `"state":"complete"`)
+	})
+	data := get("/admin/api/activities?source=zepp")
+	var items listedActivityPage
+	if data.Code != 200 || json.Unmarshal(data.Body.Bytes(), &items) != nil || items.Total != 1 ||
+		len(items.Items) != 1 || items.Items[0].Kind != "workout" || !items.Items[0].HasRoute {
+		t.Fatalf("Zepp source filter: %d %s", data.Code, data.Body)
+	}
+	if !strings.Contains(data.Body.String(), `"type":"zepp"`) {
+		t.Fatalf("incorrect original source: %s", data.Body)
+	}
+	duplicate := sendArchive("/admin/api/import/preview")
+	if duplicate.Code != 200 || !strings.Contains(duplicate.Body.String(), `"duplicate":true`) {
+		t.Fatalf("Zepp repeat preview: %d %s", duplicate.Code, duplicate.Body)
+	}
+	joyrun := get("/admin/api/activities?source=tcx")
+	if joyrun.Code != 200 || !strings.Contains(joyrun.Body.String(), `"total":0`) {
+		t.Fatalf("Zepp activity appeared under JoyRun: %d %s", joyrun.Code, joyrun.Body)
+	}
+	edit := api("PATCH", "/admin/api/activities/"+items.Items[0].ID+"/kind", bytes.NewBufferString(`{"kind":"walk"}`), "application/json")
+	if edit.Code != http.StatusConflict {
+		t.Fatalf("Zepp activity type can be changed through the JoyRun edit endpoint: %d", edit.Code)
+	}
+}
 
 type listedActivityPage struct {
 	Page  int      `json:"page"`

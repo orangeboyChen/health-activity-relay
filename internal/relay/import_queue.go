@@ -125,11 +125,11 @@ func (q managedImports) process(ctx context.Context, job relayImportJob) error {
 	if err != nil {
 		return errInvalidTCXImport
 	}
-	ready, _ := parseImportedTCX(files)
+	ready, _ := parseImportedTCX(files, job.Source)
 	if len(ready) == 0 {
 		return errInvalidTCXImport
 	}
-	return q.store.importFiles(ctx, "tcx", ready, merges)
+	return q.store.importFiles(ctx, job.Source, ready, merges)
 }
 
 func (q managedImports) runOne(ctx context.Context) bool {

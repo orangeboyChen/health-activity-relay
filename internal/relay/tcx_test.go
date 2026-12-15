@@ -74,7 +74,7 @@ func TestTCXParsing(t *testing.T) {
 		{"unsupported", strings.Replace(sampleTCX, "Running", "Other", 1), false, 0, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			file, err := parseTCX(original{Name: "sample.tcx", Data: []byte(tc.body)})
+			file, err := parseTCX(original{Name: "sample.tcx", Data: []byte(tc.body)}, "")
 			if !tc.valid {
 				if err == nil {
 					t.Fatal("invalid file accepted")
@@ -119,7 +119,7 @@ func TestZeppLifeClassification(t *testing.T) {
 		t.Run(tc.code, func(t *testing.T) {
 			body := strings.Replace(zeppTCX(tc.sport, tc.code, tc.distance),
 				"<Notes>", "<Notes>Sport description\nDevice: Example watch\n", 1)
-			imported, err := parseTCX(original{Name: "zepp.tcx", Data: []byte(body)})
+			imported, err := parseTCX(original{Name: "zepp.tcx", Data: []byte(body)}, "")
 			if err != nil || len(imported.Workouts) != 1 {
 				t.Fatalf("Zepp import: %+v %v", imported.Workouts, err)
 			}

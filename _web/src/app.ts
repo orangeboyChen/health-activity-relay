@@ -41,6 +41,7 @@ const ui = {
   files: element("files", HTMLInputElement),
   filter: element("filter", HTMLSelectElement),
   incoming: element("incoming", HTMLElement),
+  importSource: element("import-source", HTMLSelectElement),
   kindFilter: element("kind-filter", HTMLSelectElement),
   login: element("login", HTMLButtonElement),
   logout: element("logout", HTMLButtonElement),
@@ -196,6 +197,7 @@ const activityKinds = new Map(
 const sourceLabels = new Map([
   ["health", "Apple Health JSON"],
   ["zepp", "Zepp Life TCX"],
+  ["xiaomi", "Xiaomi Mi Fitness TCX"],
   ["tcx", "JoyRun TCX"],
 ]);
 
@@ -731,14 +733,27 @@ ui.drop.ondrop = (event) => {
   event.preventDefault();
   selectFiles(event.dataTransfer?.files ?? []);
 };
+function importPath(source: string) {
+  return source ? "import/" + encodeURIComponent(source) : "import";
+}
+
+ui.importSource.onchange = () => {
+  ui.preview.hidden = true;
+};
 ui.upload.onsubmit = action(ui.previewButton, async () => {
   if (!selected.length) throw new Error("Choose TCX or ZIP files first.");
-  renderPreview(
-    await readJSON("import/preview", isImportPreview, {
+  const files = selected;
+  const source = ui.importSource.value;
+  const preview = await readJSON(
+    importPath(source) + "/preview",
+    isImportPreview,
+    {
       method: "POST",
-      body: formData(selected),
-    }),
+      body: formData(files),
+    },
   );
+  if (files === selected && source === ui.importSource.value)
+    renderPreview(preview);
 });
 ui.commit.onclick = action(ui.commit, async () => {
   const merges = Object.fromEntries(
@@ -746,7 +761,7 @@ ui.commit.onclick = action(ui.commit, async () => {
       .filter(([, select]) => select.value)
       .map(([key, select]) => [key, select.value]),
   );
-  const job = await readJSON("import", isImportID, {
+  const job = await readJSON(importPath(ui.importSource.value), isImportID, {
     method: "POST",
     body: formData(selected, merges),
   });

@@ -42,10 +42,13 @@ type tcxTrackpoint struct {
 }
 
 type tcxWorkout struct {
-	ID    string `xml:"Id"`
-	Sport string `xml:"Sport,attr"`
-	Notes string `xml:"Notes"`
-	Laps  []struct {
+	ID      string `xml:"Id"`
+	Sport   string `xml:"Sport,attr"`
+	Notes   string `xml:"Notes"`
+	Creator struct {
+		Name string `xml:"Name"`
+	} `xml:"Creator"`
+	Laps []struct {
 		Start    string  `xml:"StartTime,attr"`
 		Distance float64 `xml:"DistanceMeters"`
 		Seconds  float64 `xml:"TotalTimeSeconds"`
@@ -55,21 +58,23 @@ type tcxWorkout struct {
 	} `xml:"Lap"`
 }
 
-func (item tcxWorkout) zeppType() (code string, found bool) {
+func (item tcxWorkout) provider() (source, code string) {
 	for line := range strings.SplitSeq(item.Notes, "\n") {
-		provider, code, tagged := strings.Cut(strings.TrimSpace(line), "; sport type=")
-		if tagged && (provider == "Source: Zepp Life cloud" || provider == "Source: Zepp Life") {
-			return strings.TrimSpace(code), true
+		provider, code, _ := strings.Cut(strings.TrimSpace(line), "; sport type=")
+		switch provider {
+		case "Source: Zepp Life cloud", "Source: Zepp Life":
+			return "zepp", strings.TrimSpace(code)
+		case "Source: Mi Fitness cloud", "Source: Mi Fitness":
+			return "xiaomi", strings.TrimSpace(code)
 		}
 	}
-	return "", false
+	return "", ""
 }
 
 func (item tcxWorkout) deviceName() string {
 	for line := range strings.SplitSeq(item.Notes, "\n") {
 		if name, found := strings.CutPrefix(strings.TrimSpace(line), "Device: "); found {
-			name = strings.TrimSpace(name)
-			if len(name) <= 160 && !strings.ContainsAny(name, "\t\r") {
+			if name := cleanDeviceName(name); name != "" {
 				return name
 			}
 		}
@@ -77,17 +82,48 @@ func (item tcxWorkout) deviceName() string {
 	return ""
 }
 
+func cleanDeviceName(name string) string {
+	name = strings.TrimSpace(name)
+	if len(name) > 160 || strings.ContainsAny(name, "\t\r\n") {
+		return ""
+	}
+	switch strings.ToLower(name) {
+	case "strava", "strava with barometer":
+		return ""
+	default:
+		return name
+	}
+}
+
 func (item tcxWorkout) sportKind() string {
 	sport := strings.ToLower(strings.TrimSpace(item.Sport))
 	return map[string]string{"running": "run", "walking": "walk", "hiking": "hike", "biking": "ride"}[sport]
 }
 
-func (item tcxWorkout) classification() (kind, title, source string) {
+func (item tcxWorkout) classification(source, code string) (kind, title string) {
 	kind = item.sportKind()
-	code, tagged := item.zeppType()
-	if !tagged {
-		return kind, item.Sport, "tcx"
+	switch source {
+	case "xiaomi":
+		switch code {
+		case "1":
+			return "run", "Outdoor running"
+		case "2":
+			return "walk", "Outdoor walking"
+		case "4":
+			return "hike", "Hiking"
+		}
+		if kind == "" {
+			return "workout", "Xiaomi workout"
+		}
+		return kind, item.Sport
+	case "zepp":
+		return zeppClassification(kind, item.Sport, code)
+	default:
+		return kind, item.Sport
 	}
+}
+
+func zeppClassification(kind, sport, code string) (string, string) {
 	zepp := map[string][2]string{
 		"1":  {"run", "Outdoor running"},
 		"6":  {"walk", "Outdoor walking"},
@@ -99,18 +135,18 @@ func (item tcxWorkout) classification() (kind, title, source string) {
 		"17": {"workout", "Tennis"},
 	}
 	if known, ok := zepp[code]; ok {
-		return known[0], known[1], "zepp"
+		return known[0], known[1]
 	}
 	if kind != "" {
-		return kind, item.Sport, "zepp"
+		return kind, sport
 	}
 	if len(code) == 0 || len(code) > 3 || strings.Trim(code, "0123456789") != "" {
-		return "workout", "Zepp Life workout", "zepp"
+		return "workout", "Zepp Life workout"
 	}
-	return "workout", "Zepp Life workout (type " + code + ")", "zepp"
+	return "workout", "Zepp Life workout (type " + code + ")"
 }
 
-func parseTCX(file original) (importFile, error) {
+func parseTCX(file original, requestedSource string) (importFile, error) {
 	var doc struct {
 		XMLName    xml.Name     `xml:"TrainingCenterDatabase"`
 		Activities []tcxWorkout `xml:"Activities>Activity"`
@@ -121,7 +157,17 @@ func parseTCX(file original) (importFile, error) {
 	file.Type = "tcx"
 	result := importFile{original: file}
 	for _, item := range doc.Activities {
-		kind, title, source := item.classification()
+		source, code := item.provider()
+		if requestedSource != "" && requestedSource != "tcx" {
+			if source != "" && source != requestedSource {
+				return importFile{}, errors.New("the TCX activity belongs to a different import source")
+			}
+			source = requestedSource
+		}
+		if source == "" {
+			source = "tcx"
+		}
+		kind, title := item.classification(source, code)
 		start := parseDate(strings.TrimSpace(item.ID))
 		var metres, seconds float64
 		var route = []point{}
@@ -140,12 +186,16 @@ func parseTCX(file original) (importFile, error) {
 				}
 			}
 		}
-		validDistance := positiveFinite(metres) || (source == "zepp" && metres == 0 && !isFootTrackKind(kind))
+		validDistance := positiveFinite(metres) || ((source == "zepp" || source == "xiaomi") && metres == 0 && !isFootTrackKind(kind))
 		if kind == "" || start.IsZero() || !validDistance || !positiveFinite(seconds) {
 			continue
 		}
 		keyKind := kind
-		if code, _ := item.zeppType(); code == "13" {
+		if source == "xiaomi" {
+			// Enriching an older export with a sport code can change its kind.
+			keyKind = "workout"
+		}
+		if source == "zepp" && code == "13" {
 			// Match the previous classifier so an existing import keeps its identity.
 			keyKind = item.sportKind()
 			if keyKind == "" {
@@ -159,8 +209,11 @@ func parseTCX(file original) (importFile, error) {
 			City: workoutCity(nil, route), Route: route,
 			measurements: activityMeasurements{distanceKM: metres / 1000, durationSeconds: seconds},
 		}
-		if source == "zepp" {
+		if source == "zepp" || source == "xiaomi" {
 			normalized.DeviceName = item.deviceName()
+		}
+		if source == "xiaomi" && normalized.DeviceName == "" {
+			normalized.DeviceName = cleanDeviceName(item.Creator.Name)
 		}
 		result.Workouts = append(result.Workouts, incoming{Item: normalized, Key: id, Source: source})
 	}

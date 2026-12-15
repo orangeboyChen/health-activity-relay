@@ -37,7 +37,7 @@ func TestZeppLifeArchiveUsesDistinctSource(t *testing.T) {
 		content, body := uploadForm(t, "import", "Zepp-Life-TCX.zip", zip, "")
 		return api("POST", path, body, content)
 	}
-	queued := sendArchive("/admin/api/import")
+	queued := sendArchive("/admin/api/import/zepp")
 	if queued.Code != http.StatusAccepted {
 		t.Fatalf("queue returned %d: %s", queued.Code, queued.Body)
 	}
@@ -54,7 +54,7 @@ func TestZeppLifeArchiveUsesDistinctSource(t *testing.T) {
 	if !strings.Contains(data.Body.String(), `"type":"zepp"`) {
 		t.Fatalf("incorrect original source: %s", data.Body)
 	}
-	duplicate := sendArchive("/admin/api/import/preview")
+	duplicate := sendArchive("/admin/api/import/zepp/preview")
 	if duplicate.Code != 200 || !strings.Contains(duplicate.Body.String(), `"duplicate":true`) {
 		t.Fatalf("Zepp repeat preview: %d %s", duplicate.Code, duplicate.Body)
 	}

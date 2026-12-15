@@ -104,7 +104,7 @@ func TestManagedStartupPurgesDeletedZeppBeforeReimport(t *testing.T) {
 	store := postgresStore{db: db, archive: archive}
 	// Pick a start distinct from the legacy Apple Health fixture.
 	body := strings.ReplaceAll(zeppTCX("Running", "1", 4990), "2026-03-03", "2026-03-04")
-	file, err := parseTCX(original{Name: "zepp.tcx", Data: []byte(body)})
+	file, err := parseTCX(original{Name: "zepp.tcx", Data: []byte(body)}, "")
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -265,8 +265,8 @@ func applyImport(tx *gorm.DB, source, object string, entry incoming, target stri
 		if link.OriginalID != object {
 			candidates[link.OriginalID] = struct{}{}
 		}
-		if link.permitsZeppRefresh(item, object, replaying) {
-			return refreshZeppMetadata(tx, link, item, object)
+		if link.permitsTCXMetadataRefresh(item, object, replaying) {
+			return refreshTCXMetadata(tx, link, item, object)
 		}
 		// A replay can backfill newly supported activities without overwriting
 		// an existing activity with measurements from an older upload.
@@ -320,11 +320,11 @@ func applyImport(tx *gorm.DB, source, object string, entry incoming, target stri
 	return changed, err
 }
 
-func (link relaySourceRow) permitsZeppRefresh(item activity, object string, replaying bool) bool {
-	return link.Source == "zepp" && link.ActivityID == item.ID && (!replaying || link.OriginalID == object)
+func (link relaySourceRow) permitsTCXMetadataRefresh(item activity, object string, replaying bool) bool {
+	return (link.Source == "zepp" || link.Source == "xiaomi") && link.ActivityID == item.ID && (!replaying || link.OriginalID == object)
 }
 
-func (previous *activity) applyZeppMetadata(item activity) bool {
+func (previous *activity) applyTCXMetadata(item activity) bool {
 	name := previous.DeviceName
 	if item.DeviceName != "" {
 		name = item.DeviceName
@@ -337,7 +337,7 @@ func (previous *activity) applyZeppMetadata(item activity) bool {
 	return true
 }
 
-func refreshZeppMetadata(tx *gorm.DB, link relaySourceRow, item activity, object string) (bool, error) {
+func refreshTCXMetadata(tx *gorm.DB, link relaySourceRow, item activity, object string) (bool, error) {
 	var row relayActivityRow
 	if err := tx.Take(&row, clause.Eq{Column: "id", Value: link.ActivityID}).Error; err != nil {
 		return false, err
@@ -348,7 +348,7 @@ func refreshZeppMetadata(tx *gorm.DB, link relaySourceRow, item activity, object
 	}
 	previous.measurements = row.measurements()
 	changed := false
-	if previous.applyZeppMetadata(item) {
+	if previous.applyTCXMetadata(item) {
 		var err error
 		changed, err = upsertActivity(tx, previous)
 		if err != nil {
@@ -448,8 +448,8 @@ func (s postgresStore) preview(ctx context.Context, files []importFile) ([]previ
 					return nil, err
 				}
 				preview.Duplicate = err == nil
-				if preview.Duplicate && link.permitsZeppRefresh(item, originalID, false) {
-					preview.MetadataUpdate, err = previewZeppMetadata(db, link, item, originalID)
+				if preview.Duplicate && link.permitsTCXMetadataRefresh(item, originalID, false) {
+					preview.MetadataUpdate, err = previewTCXMetadata(db, link, item, originalID)
 					if err != nil {
 						return nil, err
 					}
@@ -485,7 +485,7 @@ func (s postgresStore) preview(ctx context.Context, files []importFile) ([]previ
 	return out, nil
 }
 
-func previewZeppMetadata(db *gorm.DB, link relaySourceRow, item activity, object string) (bool, error) {
+func previewTCXMetadata(db *gorm.DB, link relaySourceRow, item activity, object string) (bool, error) {
 	// A previously archived version must not overwrite newer metadata.
 	if link.OriginalID != object {
 		var archived relayOriginalRow
@@ -506,7 +506,7 @@ func previewZeppMetadata(db *gorm.DB, link relaySourceRow, item activity, object
 	if err := json.Unmarshal(row.Data, &previous); err != nil {
 		return false, err
 	}
-	return previous.applyZeppMetadata(item), nil
+	return previous.applyTCXMetadata(item), nil
 }
 
 func mergeCandidates(db *gorm.DB, item activity) *gorm.DB {

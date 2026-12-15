@@ -57,10 +57,10 @@ func TestFilesystemFeedFiltersAndLogs(t *testing.T) {
 	if result := request(h, "POST", "/ingest", config.IngestToken, "application/json", strings.NewReader(feedBoundaryWorkouts)); result.Code != 204 {
 		t.Fatalf("ingest returned %d: %s", result.Code, result.Body)
 	}
-	want := []string{"hike-fast", "hike-slow", "indoor-long", "run-fast", "walk-slow", "yoga-cutoff", "yoga-long"}
+	want := []string{"hike-cutoff", "hike-fast", "hike-slow", "indoor-long", "run-distance-cutoff", "run-fast", "walk-cutoff", "walk-slow", "yoga-cutoff", "yoga-long"}
 	assertFeedIDs(t, h, config.ReadToken, want...)
 	logs := logBytes.String()
-	for _, field := range []string{`"published":7`, `"distance_filtered":5`, `"pace_filtered":1`, `"duration_filtered":1`, `"msg":"workout upload processed"`} {
+	for _, field := range []string{`"published":10`, `"distance_filtered":2`, `"pace_filtered":1`, `"duration_filtered":1`, `"msg":"workout upload processed"`} {
 		if !strings.Contains(logs, field) {
 			t.Errorf("missing summary field %s in %s", field, logs)
 		}

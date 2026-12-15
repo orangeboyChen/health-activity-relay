@@ -40,7 +40,7 @@ func classifyForFeed(kind string, distanceKM, minutes float64, measured activity
 		if measured.distanceKM == 0 {
 			measured.distanceKM = distanceKM
 		}
-		if measured.distanceKM <= minimumTrackDistanceKM {
+		if measured.distanceKM < minimumTrackDistanceKM {
 			return feedShortDistance
 		}
 		if kind == "run" && measured.durationSeconds >= maxRunningPaceSeconds*measured.distanceKM {

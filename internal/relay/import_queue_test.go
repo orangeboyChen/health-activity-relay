@@ -88,7 +88,7 @@ func TestExistingZeppActivityRefreshesMetadata(t *testing.T) {
 	}
 	store := postgresStore{db: db, archive: archive}
 	body := zeppTCX("Walking", "13", 540)
-	legacy, err := parseTCX(original{Name: "old.tcx", Data: []byte(body)})
+	legacy, err := parseTCX(original{Name: "old.tcx", Data: []byte(body)}, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -98,7 +98,7 @@ func TestExistingZeppActivityRefreshesMetadata(t *testing.T) {
 	}
 	updated, err := parseTCX(original{
 		Name: "updated.tcx", Data: []byte(strings.Replace(body, "</Notes>", "\nDevice: Example watch</Notes>", 1)),
-	})
+	}, "")
 	if err != nil {
 		t.Fatal(err)
 	}

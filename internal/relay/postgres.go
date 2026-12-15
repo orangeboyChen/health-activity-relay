@@ -185,11 +185,9 @@ func (s postgresStore) importFiles(ctx context.Context, source string, files []i
 			if result.Error != nil {
 				return false, result.Error
 			}
-			if result.RowsAffected == 0 {
-				continue
-			}
+			replaying := result.RowsAffected == 0
 			for _, item := range file.Workouts {
-				updated, err := applyImport(tx, source, objects[index].ID, item, merges[item.Key])
+				updated, err := applyImport(tx, source, objects[index].ID, item, merges[item.Key], replaying)
 				if err != nil {
 					return false, err
 				}
@@ -213,13 +211,15 @@ func (s postgresStore) write(ctx context.Context, change func(*gorm.DB) (bool, e
 	})
 }
 
-func applyImport(tx *gorm.DB, source, object string, entry incoming, target string) (bool, error) {
+func applyImport(tx *gorm.DB, source, object string, entry incoming, target string, replaying bool) (bool, error) {
 	item := entry.Item
 	var link relaySourceRow
 	err := tx.Select("activity_id").Where(&relaySourceRow{Source: source, SourceID: entry.Key}).Take(&link).Error
 	switch {
 	case err == nil:
-		if source == "tcx" {
+		// A replay can backfill newly supported activities without overwriting
+		// an existing activity with measurements from an older upload.
+		if replaying || source == "tcx" {
 			return false, nil
 		}
 		item.ID, target = link.ActivityID, ""

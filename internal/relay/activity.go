@@ -91,6 +91,8 @@ var workoutKinds = map[string]string{
 	"户外 徒步": "hike", "登山": "hike", "健行": "hike",
 	"Walking": "walk", "Outdoor Walk": "walk", "户外 步行": "walk", "户外步行": "walk",
 	"Indoor Walk": "indoor_walk", "Indoor Walking": "indoor_walk", "室内 步行": "indoor_walk", "室内步行": "indoor_walk",
+	"Cycling": "ride", "Outdoor Cycling": "ride", "Outdoor Cycle": "ride", "Outdoor Bike Ride": "ride",
+	"骑行": "ride", "户外骑行": "ride", "户外 骑行": "ride", "户外单车": "ride", "户外单车运动": "ride",
 	"Volleyball": "volleyball", "排球": "volleyball",
 	"Swimming": "swim", "Pool Swim": "swim", "Open Water Swim": "swim", "游泳": "swim",
 	"Traditional Strength Training": "strength", "传统力量训练": "strength",
@@ -144,6 +146,8 @@ func (source workout) normalize() (activity, bool) {
 			kind = "treadmill"
 		case kind == "walk":
 			kind = "indoor_walk"
+		case kind == "ride":
+			return activity{}, false
 		}
 	}
 	id := strings.TrimSpace(source.ID)
@@ -153,7 +157,7 @@ func (source workout) normalize() (activity, bool) {
 	}
 	distance, _ := source.Distance.convert(distanceUnits)
 	track := isTrackKind(kind)
-	if track && distance <= 0 {
+	if isFootTrackKind(kind) && distance <= 0 {
 		return activity{}, false
 	}
 	result := activity{
@@ -171,8 +175,11 @@ func (source workout) normalize() (activity, bool) {
 	if elevation, ok := source.Elevation.convert(elevationUnits); ok {
 		result.AscentMeters = rounded(elevation)
 	}
-	if kind == "run" {
+	switch kind {
+	case "run":
 		result.BestEfforts = bestEfforts(source.Splits)
+	case "ride":
+		result.DurationMinutes = source.Duration / 60
 	}
 	if track || kind == "swim" || kind == "indoor_walk" || kind == "treadmill" {
 		if distance < math.MaxFloat64/10000 {
@@ -192,6 +199,10 @@ func (source workout) normalize() (activity, bool) {
 }
 
 func isTrackKind(kind string) bool {
+	return kind == "ride" || isFootTrackKind(kind)
+}
+
+func isFootTrackKind(kind string) bool {
 	return kind == "run" || kind == "walk" || kind == "hike"
 }
 

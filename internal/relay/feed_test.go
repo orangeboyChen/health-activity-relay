@@ -94,3 +94,31 @@ func TestRevisedWorkoutCanEnterAndLeaveFeed(t *testing.T) {
 		assertFeedIDs(t, h, config.ReadToken, change.want...)
 	}
 }
+
+const cyclingWorkouts = `{"workouts":[
+  {"id":"outdoor-ride","name":"Cycling","isIndoor":false,"start":"2026-04-02T00:00:00Z","duration":65,"distance":{"qty":400,"units":"m"},"route":[{"longitude":114.05,"latitude":22.50},{"longitude":114.06,"latitude":22.51}]},
+  {"id":"short-ride","name":"Outdoor Cycling","start":"2026-04-02T00:00:00Z","duration":59,"distance":{"qty":300,"units":"m"}},
+  {"id":"indoor-ride","name":"Cycling","isIndoor":true,"start":"2026-04-02T00:00:00Z","duration":900,"distance":{"qty":4,"units":"km"}},
+  {"id":"outdoor-run","name":"Running","start":"2026-04-02T00:00:00Z","duration":1200,"distance":{"qty":3,"units":"km"}}
+]}`
+
+func TestOutdoorCyclingFeed(t *testing.T) {
+	config := testConfig(t)
+	h := testHandler(t, config)
+	if result := request(h, "POST", "/ingest", config.IngestToken, "application/json", strings.NewReader(cyclingWorkouts)); result.Code != 204 {
+		t.Fatalf("ingest returned %d: %s", result.Code, result.Body)
+	}
+	assertFeedIDs(t, h, config.ReadToken, "outdoor-ride", "outdoor-run")
+	var feed activityFeed
+	if err := json.Unmarshal(export(t, h), &feed); err != nil {
+		t.Fatal(err)
+	}
+	ride := feed.Activities[0]
+	if ride.Kind != "ride" || ride.DistanceKM != 0.4 || ride.DurationMinutes != 65.0/60 || len(ride.Route) != 2 {
+		t.Fatalf("unexpected outdoor ride: %+v", ride)
+	}
+	parsed, err := parseWorkouts([]byte(cyclingWorkouts))
+	if err != nil || len(parsed) != 3 || parsed[1].ID != "short-ride" {
+		t.Fatalf("outdoor rides should be stored regardless of the feed cutoff, indoors should be skipped: %+v, %v", parsed, err)
+	}
+}

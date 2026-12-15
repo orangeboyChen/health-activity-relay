@@ -63,12 +63,14 @@ func TestTCXParsing(t *testing.T) {
 		name, body string
 		valid      bool
 		distance   float64
+		kind       string
 	}{
-		{"ordinary", sampleTCX, true, 4.99},
-		{"short", strings.Replace(sampleTCX, "4990", "1200", 1), true, 1.2},
-		{"fallback start", strings.Replace(sampleTCX, "<Id>2026-03-03T23:01:00Z</Id>", "", 1), true, 4.99},
-		{"bad xml", "not xml", false, 0},
-		{"unsupported", strings.Replace(sampleTCX, "Running", "Other", 1), false, 0},
+		{"ordinary", sampleTCX, true, 4.99, "run"},
+		{"short", strings.Replace(sampleTCX, "4990", "1200", 1), true, 1.2, "run"},
+		{"fallback start", strings.Replace(sampleTCX, "<Id>2026-03-03T23:01:00Z</Id>", "", 1), true, 4.99, "run"},
+		{"cycling", strings.Replace(sampleTCX, "Running", "Biking", 1), true, 4.99, "ride"},
+		{"bad xml", "not xml", false, 0, ""},
+		{"unsupported", strings.Replace(sampleTCX, "Running", "Other", 1), false, 0, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			file, err := parseTCX(original{Name: "sample.tcx", Data: []byte(tc.body)})
@@ -82,7 +84,7 @@ func TestTCXParsing(t *testing.T) {
 				t.Fatalf("%+v, %v", file, err)
 			}
 			item := file.Workouts[0].Item
-			if item.DistanceKM != tc.distance || len(item.Route) != 2 || item.Kind != "run" || item.City == nil {
+			if item.DistanceKM != tc.distance || len(item.Route) != 2 || item.Kind != tc.kind || item.City == nil {
 				t.Fatalf("%+v", item)
 			}
 		})

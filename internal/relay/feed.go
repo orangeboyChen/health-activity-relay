@@ -34,7 +34,7 @@ func classifyForFeed(kind string, distanceKM, minutes float64, measured activity
 	if measured.durationSeconds == 0 {
 		measured.durationSeconds = minutes * 60
 	}
-	if isTrackKind(kind) {
+	if isFootTrackKind(kind) {
 		if measured.distanceKM == 0 {
 			measured.distanceKM = distanceKM
 		}
@@ -60,7 +60,7 @@ func feedMetrics(kind string, distanceKM, minutes float64, measured activityMeas
 	if classifyForFeed(kind, distanceKM, minutes, activityMeasurements{}) == feedIncluded {
 		return distanceKM, minutes
 	}
-	if isTrackKind(kind) && measured.distanceKM > 0 {
+	if isFootTrackKind(kind) && measured.distanceKM > 0 {
 		distanceKM = measured.distanceKM
 	}
 	if measured.durationSeconds > 0 {

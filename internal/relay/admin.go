@@ -160,7 +160,7 @@ func (a *adminService) updateKind(w http.ResponseWriter, r *http.Request) {
 		Kind string `json:"kind"`
 	}
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1024))
-	if err != nil || json.Unmarshal(body, &change) != nil || !isTrackKind(change.Kind) {
+	if err != nil || json.Unmarshal(body, &change) != nil || !isFootTrackKind(change.Kind) {
 		http.Error(w, "choose outdoor running, outdoor walking, or hiking", http.StatusBadRequest)
 		return
 	}

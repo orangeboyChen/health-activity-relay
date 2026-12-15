@@ -74,7 +74,7 @@ function summary(item) {
 }
 
 const activityKinds = {
-  run: "Running", hike: "Hiking", walk: "Walking", indoor_walk: "Indoor walking",
+  run: "Running", hike: "Hiking", walk: "Walking", ride: "Outdoor cycling", indoor_walk: "Indoor walking",
   treadmill: "Treadmill", volleyball: "Volleyball", swim: "Swimming", strength: "Strength",
   yoga: "Yoga", elliptical: "Elliptical", stair: "Stair climbing",
 };

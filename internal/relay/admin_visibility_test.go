@@ -155,3 +155,48 @@ func TestManagedTCXKindCorrectionSurvivesHealthReimport(t *testing.T) {
 	patch("run", 204)
 	assertType("run")
 }
+
+func TestManagedReplayBackfillsOutdoorCycling(t *testing.T) {
+	config, c, h := managedForTest(t)
+	db, closeDB, err := openPostgres(t.Context(), c.DatabaseURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeDB()
+	archive, err := newS3Archive(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := postgresStore{db: db, archive: archive}
+	old := importFile{
+		original: original{Name: "health-auto-export.json", Type: "json", Data: []byte(cyclingWorkouts)},
+	}
+	parsed, err := parseWorkouts(old.Data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, item := range parsed {
+		if item.Kind == "run" {
+			old.Workouts = append(old.Workouts, incoming{Item: item, Key: item.ID})
+		}
+	}
+	if err := store.importFiles(t.Context(), "health", []importFile{old}, nil); err != nil {
+		t.Fatal(err)
+	}
+	assertFeedIDs(t, h, config.ReadToken, "outdoor-run", "smoke-run-001")
+
+	upload := func(body string) {
+		t.Helper()
+		if result := request(h, "POST", "/ingest", config.IngestToken, "application/json", strings.NewReader(body)); result.Code != 204 {
+			t.Fatalf("ingest returned %d: %s", result.Code, result.Body)
+		}
+	}
+	// A newer version of the existing run is too slow. Replaying the old
+	// original should recover the rides and keep that newer run version.
+	newer := `{"workouts":[{"id":"outdoor-run","name":"Running","start":"2026-04-02T00:00:00Z","duration":1500,"distance":{"qty":3,"units":"km"}}]}`
+	upload(newer)
+	upload(cyclingWorkouts)
+	assertFeedIDs(t, h, config.ReadToken, "outdoor-ride", "smoke-run-001")
+	upload(cyclingWorkouts)
+	assertFeedIDs(t, h, config.ReadToken, "outdoor-ride", "smoke-run-001")
+}

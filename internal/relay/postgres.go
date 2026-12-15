@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"path"
 	"slices"
@@ -145,7 +146,8 @@ func (s postgresStore) loadFeed(ctx context.Context) (feedSnapshot, error) {
 			}
 			var owners []relaySourceRow
 			if err := tx.Select("activity_id", "source").
-				Where("activity_id IN ? AND source_id = activity_id", batch).
+				Where(map[string]any{"activity_id": batch}).
+				Where(clause.Eq{Column: "source_id", Value: clause.Column{Name: "activity_id"}}).
 				Find(&owners).Error; err != nil {
 				return err
 			}
@@ -195,6 +197,7 @@ func (s postgresStore) importFiles(ctx context.Context, source string, files []i
 	// same bytes can safely reclaim the key before the cleanup worker runs.
 	return s.write(ctx, func(tx *gorm.DB) (bool, error) {
 		changed := false
+		candidates := make(map[string]struct{}, len(files))
 		for _, file := range files {
 			object, err := s.storeOriginal(tx, file.original)
 			if err != nil {
@@ -209,17 +212,34 @@ func (s postgresStore) importFiles(ctx context.Context, source string, files []i
 				if err := tx.Delete(&relayArchiveDeletion{Key: object.Key}).Error; err != nil {
 					return false, err
 				}
+				replaying, err = originalWasRetired(tx, object.ID)
+				if err != nil {
+					return false, err
+				}
+				candidates[object.ID] = struct{}{}
 			}
 			for _, item := range file.Workouts {
-				updated, err := applyImport(tx, item.sourceOr(source), object.ID, item, merges[item.Key], replaying)
+				updated, err := applyImport(tx, item.sourceOr(source), object.ID, item, merges[item.Key], replaying, candidates)
 				if err != nil {
 					return false, err
 				}
 				changed = changed || updated
 			}
 		}
-		return changed, nil
+		if len(candidates) == 0 {
+			return changed, nil
+		}
+		ids := slices.Collect(maps.Keys(candidates))
+		return changed, queueOriginalCleanup(tx, unreferencedOriginals(tx).Where(map[string]any{"id": ids}))
 	})
+}
+
+func originalWasRetired(tx *gorm.DB, id string) (bool, error) {
+	err := tx.Take(&relayOriginalReplay{ID: id}).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return false, nil
+	}
+	return err == nil, err
 }
 
 func (s postgresStore) write(ctx context.Context, change func(*gorm.DB) (bool, error)) error {
@@ -235,13 +255,16 @@ func (s postgresStore) write(ctx context.Context, change func(*gorm.DB) (bool, e
 	})
 }
 
-func applyImport(tx *gorm.DB, source, object string, entry incoming, target string, replaying bool) (bool, error) {
+func applyImport(tx *gorm.DB, source, object string, entry incoming, target string, replaying bool, candidates map[string]struct{}) (bool, error) {
 	item := entry.Item
 	var link relaySourceRow
 	err := tx.Select("activity_id", "source", "source_id", "original_id").
 		Where(&relaySourceRow{Source: source, SourceID: entry.Key}).Take(&link).Error
 	switch {
 	case err == nil:
+		if link.OriginalID != object {
+			candidates[link.OriginalID] = struct{}{}
+		}
 		if link.permitsZeppRefresh(item, object, replaying) {
 			return refreshZeppMetadata(tx, link, item, object)
 		}
@@ -468,6 +491,10 @@ func previewZeppMetadata(db *gorm.DB, link relaySourceRow, item activity, object
 		var archived relayOriginalRow
 		err := db.Select("id").Take(&archived, clause.Eq{Column: "id", Value: object}).Error
 		if !errors.Is(err, gorm.ErrRecordNotFound) {
+			return false, err
+		}
+		retired, err := originalWasRetired(db, object)
+		if err != nil || retired {
 			return false, err
 		}
 	}

@@ -24,6 +24,8 @@ type activity struct {
 	ID              string         `json:"id"`
 	Kind            string         `json:"kind"`
 	Title           string         `json:"title"`
+	Source          string         `json:"source,omitempty"`
+	DeviceName      string         `json:"deviceName,omitempty"`
 	Date            time.Time      `json:"date"`
 	DistanceKM      float64        `json:"distanceKm"`
 	DurationMinutes float64        `json:"durationMinutes"`
@@ -172,7 +174,7 @@ func (source workout) normalize() (activity, bool) {
 		return activity{}, false
 	}
 	result := activity{
-		ID: id, Kind: kind, Title: name, Date: date,
+		ID: id, Kind: kind, Title: name, Source: "health", Date: date,
 		DurationMinutes: math.Round(source.Duration / 60),
 		Route:           []point{},
 		Temperature:     source.temperature(),

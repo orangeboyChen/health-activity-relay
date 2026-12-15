@@ -109,22 +109,29 @@ func TestZeppLifeClassification(t *testing.T) {
 		{"Other", "6", "walk", "Outdoor walking", 4990},
 		{"Running", "8", "treadmill", "Treadmill", 4990},
 		{"Biking", "9", "ride", "Outdoor cycling", 4990},
+		{"Other", "13", "hike", "Hiking", 540},
 		{"Other", "14", "swim", "Pool swimming", 500},
-		{"Other", "16", "workout", "Zepp Life workout (type 16)", 0},
+		{"Other", "16", "workout", "Workout", 0},
+		{"Other", "17", "workout", "Tennis", 0},
 		{"Other", "", "workout", "Zepp Life workout", 0},
 		{"Hiking", "42", "hike", "Hiking", 5000},
 	} {
 		t.Run(tc.code, func(t *testing.T) {
-			body := zeppTCX(tc.sport, tc.code, tc.distance)
+			body := strings.Replace(zeppTCX(tc.sport, tc.code, tc.distance),
+				"<Notes>", "<Notes>Sport description\nDevice: Example watch\n", 1)
 			imported, err := parseTCX(original{Name: "zepp.tcx", Data: []byte(body)})
 			if err != nil || len(imported.Workouts) != 1 {
 				t.Fatalf("Zepp import: %+v %v", imported.Workouts, err)
 			}
 			item := imported.Workouts[0]
-			if item.Source != "zepp" || item.Item.Kind != tc.kind || item.Item.Title != tc.title ||
+			if item.Source != "zepp" || item.Item.Source != "zepp" || item.Item.DeviceName != "Example watch" ||
+				item.Item.Kind != tc.kind || item.Item.Title != tc.title ||
 				item.Item.DistanceKM != float64(tc.distance)/1000 || item.Item.DurationMinutes != 1801.0/60 ||
 				len(item.Item.Route) != 2 {
 				t.Fatalf("incorrect Zepp activity: %+v", item)
+			}
+			if tc.code == "13" && (!strings.HasSuffix(item.Key, "-workout") || item.Item.feedStatus() != feedIncluded) {
+				t.Fatalf("short Zepp hike lost its original import key or was excluded: %+v", item)
 			}
 		})
 	}

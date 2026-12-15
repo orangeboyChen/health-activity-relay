@@ -75,6 +75,56 @@ func TestDiskWorkerProcessesRecoveredUpload(t *testing.T) {
 	assertFeedIDs(t, h, config.ReadToken, "smoke-run-001")
 }
 
+func TestExistingZeppActivityRefreshesMetadata(t *testing.T) {
+	_, config, _ := managedForTest(t)
+	db, closeDB, err := openPostgres(t.Context(), config.DatabaseURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeDB()
+	archive, err := newS3Archive(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := postgresStore{db: db, archive: archive}
+	body := zeppTCX("Other", "13", 540)
+	legacy, err := parseTCX(original{Name: "old.tcx", Data: []byte(body)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy.Workouts[0].Item.Kind, legacy.Workouts[0].Item.Title = "workout", "Zepp Life workout (type 13)"
+	if err := store.importFiles(t.Context(), "tcx", []importFile{legacy}, nil); err != nil {
+		t.Fatal(err)
+	}
+	updated, err := parseTCX(original{
+		Name: "updated.tcx", Data: []byte(strings.Replace(body, "</Notes>", "\nDevice: Example watch</Notes>", 1)),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := store.importFiles(t.Context(), "tcx", []importFile{updated}, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	snapshot, err := store.loadFeed(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var feed activityFeed
+	if err := json.Unmarshal(snapshot.body, &feed); err != nil || len(feed.Activities) != 2 {
+		t.Fatalf("expected one reclassified hike: %+v, %v", feed, err)
+	}
+	if health := feed.Activities[1]; health.ID != "smoke-run-001" || health.Source != "health" {
+		t.Fatalf("expected the existing health workout: %+v", health)
+	}
+	got := feed.Activities[0]
+	if got.ID != legacy.Workouts[0].Key || got.Kind != "hike" || got.Source != "zepp" ||
+		got.DeviceName != "Example watch" || got.DistanceKM != 0.54 || len(got.Route) != 2 {
+		t.Fatalf("unexpected refreshed activity: %+v", got)
+	}
+}
+
 func TestManagedWorkerRecoversHealthAndTracksTCX(t *testing.T) {
 	config, c, _ := managedForTest(t)
 	c.OpenSetup, c.ImportLegacy = true, false

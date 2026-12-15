@@ -1,5 +1,7 @@
 package relay
 
+import "strings"
+
 const (
 	minimumTrackDistanceKM  = 2
 	maxRunningPaceSeconds   = 8 * 60
@@ -50,8 +52,15 @@ func classifyForFeed(kind string, distanceKM, minutes float64, measured activity
 	return feedIncluded
 }
 
+func classifyRecordForFeed(id, kind string, distanceKM, minutes float64, measured activityMeasurements) feedStatus {
+	if kind == "hike" && distanceKM > 0 && strings.HasPrefix(id, "zepp-") {
+		return feedIncluded
+	}
+	return classifyForFeed(kind, distanceKM, minutes, measured)
+}
+
 func (item activity) feedStatus() feedStatus {
-	return classifyForFeed(item.Kind, item.DistanceKM, item.DurationMinutes, item.measurements)
+	return classifyRecordForFeed(item.ID, item.Kind, item.DistanceKM, item.DurationMinutes, item.measurements)
 }
 
 // Keep the established display rounding unless it would put a published

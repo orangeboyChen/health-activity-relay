@@ -103,7 +103,7 @@ func (row relayActivityRow) feedStatus() feedStatus {
 	if row.Hidden {
 		return feedHidden
 	}
-	return classifyForFeed(row.Kind, row.Distance, row.Minutes, row.measurements())
+	return classifyRecordForFeed(row.ID, row.Kind, row.Distance, row.Minutes, row.measurements())
 }
 
 func (s postgresStore) loadFeed(ctx context.Context) (feedSnapshot, error) {
@@ -138,13 +138,29 @@ func (s postgresStore) loadFeed(ctx context.Context) (feedSnapshot, error) {
 				Clauses(activityOrder()).Find(&published).Error; err != nil {
 				return err
 			}
+			var owners []relaySourceRow
+			if err := tx.Select("activity_id", "source").
+				Where("activity_id IN ? AND source_id = activity_id", batch).
+				Find(&owners).Error; err != nil {
+				return err
+			}
+			sources := make(map[string]string, len(owners))
+			for _, owner := range owners {
+				if sources[owner.ActivityID] == "" || owner.Source == "health" {
+					sources[owner.ActivityID] = owner.Source
+				}
+			}
 			for _, row := range published {
 				data := json.RawMessage(row.Data)
 				metrics, hasMetrics := adjusted[row.ID]
-				if hasMetrics || row.KindOverride != "" {
+				source := sources[row.ID]
+				if hasMetrics || row.KindOverride != "" || source != "" {
 					item, err := activityJSON(row)
 					if err != nil {
 						return err
+					}
+					if _, present := item["source"]; !present && source != "" {
+						item["source"], _ = json.Marshal(source)
 					}
 					if hasMetrics {
 						item["distanceKm"], _ = json.Marshal(metrics[0])
@@ -214,12 +230,12 @@ func (s postgresStore) write(ctx context.Context, change func(*gorm.DB) (bool, e
 func applyImport(tx *gorm.DB, source, object string, entry incoming, target string, replaying bool) (bool, error) {
 	item := entry.Item
 	var link relaySourceRow
-	err := tx.Select("activity_id").Where(&relaySourceRow{Source: source, SourceID: entry.Key}).Take(&link).Error
+	err := tx.Select("activity_id", "source", "source_id").Where(&relaySourceRow{Source: source, SourceID: entry.Key}).Take(&link).Error
 	switch {
 	case err == nil:
 		// A replay can backfill newly supported activities without overwriting
 		// an existing activity with measurements from an older upload.
-		if replaying || source == "tcx" || source == "zepp" {
+		if replaying || source == "tcx" {
 			return false, nil
 		}
 		if link.ActivityID != item.ID {
@@ -227,6 +243,9 @@ func applyImport(tx *gorm.DB, source, object string, entry incoming, target stri
 			// the normalized activity it was linked to.
 			return false, tx.Model(&link).Where(&relaySourceRow{Source: source, SourceID: entry.Key}).
 				Update("original_id", object).Error
+		}
+		if source == "zepp" {
+			return refreshZeppMetadata(tx, link, item, object)
 		}
 		target = ""
 	case !errors.Is(err, gorm.ErrRecordNotFound):
@@ -266,6 +285,30 @@ func applyImport(tx *gorm.DB, source, object string, entry incoming, target stri
 		Columns:   []clause.Column{{Name: "source"}, {Name: "source_id"}},
 		DoUpdates: clause.AssignmentColumns([]string{"original_id"}),
 	}).Create(&link).Error
+	return changed, err
+}
+
+func refreshZeppMetadata(tx *gorm.DB, link relaySourceRow, item activity, object string) (bool, error) {
+	var row relayActivityRow
+	if err := tx.Take(&row, clause.Eq{Column: "id", Value: link.ActivityID}).Error; err != nil {
+		return false, err
+	}
+	var previous activity
+	if err := json.Unmarshal(row.Data, &previous); err != nil {
+		return false, err
+	}
+	previous.measurements = row.measurements()
+	previous.Source = item.Source
+	if item.DeviceName != "" {
+		previous.DeviceName = item.DeviceName
+	}
+	previous.Kind, previous.Title = item.Kind, item.Title
+	changed, err := upsertActivity(tx, previous)
+	if err != nil {
+		return false, err
+	}
+	err = tx.Model(&link).Where(&relaySourceRow{Source: link.Source, SourceID: link.SourceID}).
+		Update("original_id", object).Error
 	return changed, err
 }
 

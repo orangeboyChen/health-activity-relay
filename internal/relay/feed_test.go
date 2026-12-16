@@ -15,10 +15,10 @@ const feedBoundaryWorkouts = `{"workouts":[
   {"id":"run-pace-cutoff","name":"Running","start":"2026-04-01T00:00:53Z","duration":1020,"distance":{"qty":2.125,"units":"km"}},
   {"id":"run-distance-cutoff","name":"Running","start":"2026-04-01T00:00:55Z","duration":450,"distance":{"qty":2,"units":"km"}},
   {"id":"run-short","name":"Running","start":"2026-04-01T00:00:52Z","duration":450,"distance":{"qty":1999.99,"units":"m"}},
-  {"id":"hike-fast","name":"Hiking","start":"2026-04-01T00:00:58Z","duration":900,"distance":{"qty":2.1,"units":"km"}},
+  {"id":"hike-fast","name":"Hiking","start":"2026-04-01T00:00:58Z","duration":905,"distance":{"qty":2.1,"units":"km"}},
   {"id":"hike-slow","name":"Hiking","start":"2026-04-01T00:00:57Z","duration":1200,"distance":{"qty":2.1,"units":"km"}},
   {"id":"hike-cutoff","name":"Hiking","start":"2026-04-01T00:00:59Z","duration":900,"distance":{"qty":2,"units":"km"}},
-  {"id":"walk-slow","name":"Walking","start":"2026-04-01T00:00:49Z","duration":1500,"distance":{"qty":2000.01,"units":"m"}},
+  {"id":"walk-slow","name":"Walking","start":"2026-04-01T00:00:49Z","duration":1499.5,"distance":{"qty":2000.01,"units":"m"}},
   {"id":"walk-cutoff","name":"Walking","start":"2026-04-01T00:00:51Z","duration":900,"distance":{"qty":2,"units":"km"}},
   {"id":"walk-short","name":"Walking","start":"2026-04-01T00:00:50Z","duration":300,"distance":{"qty":1,"units":"km"}},
   {"id":"yoga-short","name":"Yoga","start":"2026-04-01T00:00:46Z","duration":59},
@@ -27,7 +27,7 @@ const feedBoundaryWorkouts = `{"workouts":[
   {"id":"indoor-long","name":"Indoor Running","start":"2026-04-01T00:00:56Z","duration":61,"distance":{"qty":0.5,"units":"km"}}
 ]}`
 
-func assertFeedIDs(t *testing.T, h http.Handler, token string, want ...string) {
+func assertFeedIDs(t *testing.T, h http.Handler, token string, want ...string) []blogActivity {
 	t.Helper()
 	response := request(h, "GET", "/activities.json", token, "", nil)
 	var feed blogFeed
@@ -48,6 +48,49 @@ func assertFeedIDs(t *testing.T, h http.Handler, token string, want ...string) {
 	if !slices.Equal(got, expected) {
 		t.Fatalf("exported IDs %v, want %v for %v", got, expected, want)
 	}
+	return feed.Activities
+}
+
+func assertBoundaryFeedDurations(t *testing.T, activities []blogActivity) {
+	t.Helper()
+	durations := make(map[string]float64, len(activities))
+	for _, item := range activities {
+		durations[item.ID] = item.DurationMinutes
+	}
+	for id, seconds := range map[string]float64{
+		"hike-fast": 905, "indoor-long": 61, "run-fast": 959, "walk-slow": 1499.5, "yoga-long": 61,
+	} {
+		if minutes := durations[blogActivityID([]byte("writer"), id)]; minutes != seconds/60 {
+			t.Errorf("%s has duration %v minutes, want %v", id, minutes, seconds/60)
+		}
+	}
+}
+
+func TestFeedDistanceRoundingWithPreciseDuration(t *testing.T) {
+	const runDistance = 2.00014
+	tests := []struct {
+		name              string
+		distance, minutes float64
+		measured          activityMeasurements
+		wantDistance      float64
+		wantMinutes       float64
+	}{
+		{"legacy row", 2.1, 13, activityMeasurements{}, 2.1, 13},
+		{"rounded distance retained", 2.0001, 13, activityMeasurements{runDistance, 779.5}, 2.0001, 779.5 / 60},
+		{"previous threshold correction retained", 2, 16, activityMeasurements{2.00001, 959}, 2.00001, 959.0 / 60},
+		{"precise duration also passes the threshold", 2.0001, 16, activityMeasurements{runDistance, 960.0625}, runDistance, 960.0625 / 60},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			distance, minutes := feedMetrics("run", tc.distance, tc.minutes, tc.measured)
+			if distance != tc.wantDistance || minutes != tc.wantMinutes {
+				t.Fatalf("feed metrics = (%v, %v), want (%v, %v)", distance, minutes, tc.wantDistance, tc.wantMinutes)
+			}
+			if status := classifyForFeed("run", distance, minutes, activityMeasurements{}); status != feedIncluded {
+				t.Fatalf("published metrics fail the threshold: %v", status)
+			}
+		})
+	}
 }
 
 func TestFilesystemFeedFiltersAndLogs(t *testing.T) {
@@ -62,7 +105,7 @@ func TestFilesystemFeedFiltersAndLogs(t *testing.T) {
 		t.Fatalf("ingest returned %d: %s", result.Code, result.Body)
 	}
 	want := []string{"hike-cutoff", "hike-fast", "hike-slow", "indoor-long", "run-distance-cutoff", "run-fast", "walk-cutoff", "walk-slow", "yoga-cutoff", "yoga-long"}
-	assertFeedIDs(t, h, config.ReadToken, want...)
+	assertBoundaryFeedDurations(t, assertFeedIDs(t, h, config.ReadToken, want...))
 	logs := logBytes.String()
 	for _, field := range []string{`"published":10`, `"distance_filtered":2`, `"pace_filtered":1`, `"duration_filtered":1`, `"msg":"workout upload processed"`} {
 		if !strings.Contains(logs, field) {
@@ -76,7 +119,7 @@ func TestFilesystemFeedFiltersAndLogs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	assertFeedIDs(t, recovered, config.ReadToken, want...)
+	assertBoundaryFeedDurations(t, assertFeedIDs(t, recovered, config.ReadToken, want...))
 }
 
 func TestRevisedWorkoutCanEnterAndLeaveFeed(t *testing.T) {

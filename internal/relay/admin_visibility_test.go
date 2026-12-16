@@ -44,7 +44,7 @@ func TestManagedFeedVisibilityAndBulkDelete(t *testing.T) {
 		t.Fatalf("export filtering removed stored runs: %+v", page)
 	}
 	all := []string{"hike-cutoff", "hike-fast", "hike-slow", "indoor-long", "run-distance-cutoff", "run-fast", "walk-cutoff", "walk-slow", "yoga-cutoff", "yoga-long", "smoke-run-001"}
-	assertFeedIDs(t, h, config.ReadToken, all...)
+	assertBoundaryFeedDurations(t, assertFeedIDs(t, h, config.ReadToken, all...))
 
 	withoutHikeFast := append([]string{all[0]}, all[2:]...)
 	send("POST", "/hike-fast/hide", "", 204)

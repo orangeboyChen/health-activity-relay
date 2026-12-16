@@ -175,20 +175,25 @@ func TestSparseRunningExportPreservesBestEfforts(t *testing.T) {
 		assertEffort(upload.expected)
 	}
 
-	// Keep the exact measurement for later matching, even when the exported
-	// workout still rounds to the same duration and has no best efforts.
+	// A correction within the same stored minute still changes the public
+	// duration and must be replayed as a published update.
 	before := s.snapshot.Load()
 	if err := saveBody(s, run(1502, 0)); err != nil {
 		t.Fatal(err)
 	}
-	if s.snapshot.Load() != before || s.records["running"].measurements.durationSeconds != 1502 {
-		t.Fatal("an internal measurement change should be recorded without replacing the feed")
+	after := s.snapshot.Load()
+	var feed activityFeed
+	if err := json.Unmarshal(after.body, &feed); err != nil {
+		t.Fatal(err)
+	}
+	if before == after || len(feed.Activities) != 1 || feed.Activities[0].DurationMinutes != 1502.0/60 {
+		t.Fatalf("precise measurement change did not update the feed: %s", after.body)
 	}
 	recovered, err := openStore(dataDir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !bytes.Equal(before.body, recovered.snapshot.Load().body) || recovered.records["running"].measurements.durationSeconds != 1502 {
-		t.Fatal("replay should restore the internal change without changing the feed")
+	if !bytes.Equal(after.body, recovered.snapshot.Load().body) || recovered.records["running"].measurements.durationSeconds != 1502 {
+		t.Fatal("replay did not preserve the corrected duration")
 	}
 }

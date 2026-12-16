@@ -28,7 +28,20 @@
         <div id="route-content" hidden>
         <h1 id="route-title"></h1>
         <p id="route-summary"></p>
-        <figure>
+        <form id="race-editor" class="race-editor" hidden>
+          <fieldset id="race-fields">
+            <legend>Race</legend>
+            <div class="race-fields">
+              <label for="race-name">Race name<input id="race-name" maxlength="160"></label>
+              <label for="race-url">Race link (optional)<input id="race-url" type="url" maxlength="2048"></label>
+              <div class="actions">
+                <button class="primary" type="submit">Save race</button>
+                <button id="race-clear" class="danger" type="button" hidden>Remove race</button>
+              </div>
+            </div>
+          </fieldset>
+        </form>
+        <figure id="route-figure" hidden>
           <svg class="route-map" viewBox="0 0 800 480" role="img" aria-label="GPS route, north up">
             <g id="route-tiles" aria-hidden="true"></g>
             <path id="route-line"></path>

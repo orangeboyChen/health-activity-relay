@@ -37,6 +37,7 @@ type activity struct {
 	Place           string         `json:"place,omitempty"`
 	PlaceEn         string         `json:"placeEn,omitempty"`
 	BestEfforts     map[string]int `json:"bestEfforts,omitempty"`
+	Race            *activityRace  `json:"race,omitempty"`
 	Route           []point        `json:"route"`
 
 	measurements activityMeasurements

@@ -31,6 +31,7 @@ type blogActivity struct {
 	City            *blogCity      `json:"city,omitempty"`
 	Place           string         `json:"place,omitempty"`
 	BestEfforts     map[string]int `json:"bestEfforts,omitempty"`
+	Race            *activityRace  `json:"race,omitempty"`
 	Route           []point        `json:"route"`
 }
 
@@ -65,7 +66,7 @@ func blogFeedJSON(body []byte, key []byte) ([]byte, error) {
 			Kind: item.Kind, Source: item.Source,
 			DistanceKM: item.DistanceKM, DurationMinutes: item.DurationMinutes,
 			Temperature: item.Temperature, Humidity: item.Humidity, AirQualityIndex: item.AirQualityIndex,
-			Place: item.Place, Route: item.Route,
+			Place: item.Place, Race: item.Race, Route: item.Route,
 		}
 		if item.Kind == "hike" {
 			result.AscentMeters = item.AscentMeters

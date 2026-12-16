@@ -1,11 +1,12 @@
 import {
   type ActivityPage,
+  type ActivityRace,
   type ActivitySummary,
   type ImportPreview,
   type ListedActivity,
   type Route,
+  isActivityDetail,
   isActivityPage,
-  isActivityRoute,
   isImportID,
   isImportPreview,
   isImportStatus,
@@ -56,8 +57,14 @@ const ui = {
   previewButton: element("preview-button", HTMLButtonElement),
   previousPage: element("previous-page", HTMLButtonElement),
   problems: element("problems", HTMLElement),
+  raceClear: element("race-clear", HTMLButtonElement),
+  raceEditor: element("race-editor", HTMLFormElement),
+  raceFields: element("race-fields", HTMLFieldSetElement),
+  raceName: element("race-name", HTMLInputElement),
+  raceURL: element("race-url", HTMLInputElement),
   routeContent: element("route-content", HTMLElement),
   routeDetail: element("route-detail", HTMLElement),
+  routeFigure: element("route-figure", HTMLElement),
   routeFinish: element("route-finish", SVGCircleElement),
   routeLine: element("route-line", SVGPathElement),
   routeStart: element("route-start", SVGCircleElement),
@@ -115,7 +122,10 @@ function showError(error: unknown): void {
   );
 }
 
-function action(control: HTMLButtonElement, handler: () => Promise<void>) {
+function action(
+  control: HTMLButtonElement | HTMLFieldSetElement,
+  handler: () => Promise<void>,
+) {
   return (event: Event) => {
     event.preventDefault();
     control.disabled = true;
@@ -466,14 +476,10 @@ function renderActivities(page: ActivityPage) {
         title.append(checkbox);
       }
       const heading = node("strong");
-      if (item.hasRoute) {
-        const link = node("a", item.title);
-        link.href =
-          "/admin/activities/" + encodeURIComponent(item.id) + location.search;
-        heading.append(link);
-      } else {
-        heading.textContent = item.title;
-      }
+      const link = node("a", item.title);
+      link.href =
+        "/admin/activities/" + encodeURIComponent(item.id) + location.search;
+      heading.append(link);
       title.append(heading);
       if (item.hidden && !item.deleted) title.append(node("small", "Hidden"));
 
@@ -626,18 +632,32 @@ function drawRoute(route: Route) {
   }
 }
 
-async function loadRoute(id: string, signal: AbortSignal) {
+function showRace(race: ActivityRace | undefined) {
+  ui.raceName.value = race?.name ?? "";
+  ui.raceURL.value = race?.url ?? "";
+  ui.raceClear.hidden = race === undefined;
+}
+
+async function saveRace(id: string, race: ActivityRace) {
+  await send("activities/" + id + "/race", {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(race),
+  });
+  showRace(race.name ? race : undefined);
+  feedback(race.name ? "Race details saved." : "Race removed.");
+}
+
+async function loadActivityDetail(id: string, signal: AbortSignal) {
   let result;
   try {
-    result = await readJSON("activities/" + id + "/route", isActivityRoute, {
-      signal,
-    });
+    result = await readJSON("activities/" + id, isActivityDetail, { signal });
   } catch (error) {
     if (signal.aborted) return;
     throw error;
   }
   if (signal.aborted) return;
-  const { activity, timeZone } = result;
+  const { activity, timeZone, deleted } = result;
   date = new Intl.DateTimeFormat(undefined, {
     dateStyle: "medium",
     timeStyle: "short",
@@ -651,7 +671,19 @@ async function loadRoute(id: string, signal: AbortSignal) {
     metrics.push(whole.format(activity.ascentMeters) + " m ascent");
   ui.routeTitle.textContent = activity.title;
   ui.routeSummary.textContent = metrics.join(" · ");
-  drawRoute(activity.route);
+  if (activity.route) drawRoute(activity.route);
+  ui.routeFigure.hidden = activity.route === undefined;
+  ui.raceEditor.hidden = deleted === true;
+  showRace(activity.race);
+  ui.raceEditor.onsubmit = action(ui.raceFields, () =>
+    saveRace(id, {
+      name: ui.raceName.value.trim(),
+      url: ui.raceURL.value.trim(),
+    }),
+  );
+  ui.raceClear.onclick = action(ui.raceFields, () =>
+    saveRace(id, { name: "" }),
+  );
   ui.routeContent.hidden = false;
 }
 
@@ -863,7 +895,7 @@ async function start() {
     ui.routeLine.removeAttribute("d");
   }
   if (status.signedIn) {
-    if (routeID !== undefined) await loadRoute(routeID, signal);
+    if (routeID !== undefined) await loadActivityDetail(routeID, signal);
     else await loadActivities();
   } else if (!status.enrolled && !status.canBootstrap)
     feedback(

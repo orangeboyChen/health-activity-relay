@@ -140,7 +140,7 @@ func (s postgresStore) loadFeed(ctx context.Context) (feedSnapshot, error) {
 		// the selected IDs, ordered output and update timestamp consistent.
 		for batch := range slices.Chunk(ids, 1000) {
 			var published []relayActivityRow
-			if err := tx.Select("id", "data", "kind_override").Where(map[string]any{"id": batch}).
+			if err := tx.Select("id", "data", "kind_override", "race_name", "race_url").Where(map[string]any{"id": batch}).
 				Clauses(activityOrder()).Find(&published).Error; err != nil {
 				return err
 			}
@@ -161,7 +161,7 @@ func (s postgresStore) loadFeed(ctx context.Context) (feedSnapshot, error) {
 				data := json.RawMessage(row.Data)
 				metrics, hasMetrics := adjusted[row.ID]
 				source := sources[row.ID]
-				if hasMetrics || row.KindOverride != "" || source != "" {
+				if hasMetrics || row.KindOverride != "" || row.RaceName != "" || source != "" {
 					item, err := activityJSON(row)
 					if err != nil {
 						return err

@@ -15,7 +15,7 @@ var correctedTrackTitles = map[string]string{
 	"run": "Outdoor running", "walk": "Outdoor walking", "hike": "Hiking",
 }
 
-// activityJSON projects a manual type without overwriting the imported data.
+// activityJSON projects administrator edits onto the imported data.
 func activityJSON(row relayActivityRow) (map[string]json.RawMessage, error) {
 	var item map[string]json.RawMessage
 	if err := json.Unmarshal(row.Data, &item); err != nil {
@@ -30,6 +30,9 @@ func activityJSON(row relayActivityRow) (map[string]json.RawMessage, error) {
 		if row.KindOverride != "run" {
 			delete(item, "bestEfforts")
 		}
+	}
+	if row.RaceName != "" {
+		item["race"], _ = json.Marshal(activityRace{Name: row.RaceName, URL: row.RaceURL})
 	}
 	return item, nil
 }

@@ -67,7 +67,9 @@ func (a *adminService) mount(root *http.ServeMux) {
 	sub.HandleFunc("POST /admin/api/login/finish", a.keys.finish(false))
 	sub.HandleFunc("POST /admin/api/logout", a.keys.end)
 	sub.HandleFunc("GET /admin/api/activities", a.requireAdmin(a.activities))
-	sub.HandleFunc("GET /admin/api/activities/{id}/route", a.requireAdmin(a.activityRoute))
+	sub.HandleFunc("GET /admin/api/activities/{id}", a.requireAdmin(a.activityDetail(false)))
+	sub.HandleFunc("GET /admin/api/activities/{id}/route", a.requireAdmin(a.activityDetail(true)))
+	sub.HandleFunc("PUT /admin/api/activities/{id}/race", a.requireAdmin(a.updateRace))
 	sub.HandleFunc("POST /admin/api/import/preview", a.requireAdmin(a.upload(false)))
 	sub.HandleFunc("POST /admin/api/import", a.requireAdmin(a.upload(true)))
 	sub.HandleFunc("POST /admin/api/import/{source}/preview", a.requireAdmin(a.upload(false)))
@@ -165,31 +167,37 @@ func (a *adminService) activities(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(items)
 }
 
-func (a *adminService) activityRoute(w http.ResponseWriter, r *http.Request) {
-	var row relayActivityRow
-	err := a.store.db.WithContext(r.Context()).Select("data", "kind_override").
-		Take(&row, clause.Eq{Column: "id", Value: r.PathValue("id")}).Error
-	if errors.Is(err, gorm.ErrRecordNotFound) {
-		a.failed(w, errNotFound)
-		return
+func (a *adminService) activityDetail(requireRoute bool) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var row relayActivityRow
+		err := a.store.db.WithContext(r.Context()).Select("data", "kind_override", "race_name", "race_url", "deleted").
+			Take(&row, clause.Eq{Column: "id", Value: r.PathValue("id")}).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			a.failed(w, errNotFound)
+			return
+		}
+		if err != nil {
+			a.failed(w, err)
+			return
+		}
+		item, err := activityJSON(row)
+		if err != nil {
+			a.failed(w, err)
+			return
+		}
+		if !hasActivityRoute(item["route"]) {
+			if requireRoute {
+				http.Error(w, "No GPS route was recorded for this activity.", http.StatusNotFound)
+				return
+			}
+			delete(item, "route")
+		}
+		writeJSON(w, struct {
+			Activity map[string]json.RawMessage `json:"activity"`
+			Zone     string                     `json:"timeZone"`
+			Deleted  bool                       `json:"deleted,omitempty"`
+		}{item, a.zone.String(), row.Deleted})
 	}
-	if err != nil {
-		a.failed(w, err)
-		return
-	}
-	item, err := activityJSON(row)
-	if err != nil {
-		a.failed(w, err)
-		return
-	}
-	if !hasActivityRoute(item["route"]) {
-		http.Error(w, "No GPS route was recorded for this activity.", http.StatusNotFound)
-		return
-	}
-	writeJSON(w, struct {
-		Activity map[string]json.RawMessage `json:"activity"`
-		Zone     string                     `json:"timeZone"`
-	}{item, a.zone.String()})
 }
 func (a *adminService) updateVisibility(hidden bool) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {

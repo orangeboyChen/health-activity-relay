@@ -37,6 +37,7 @@ type importFile struct {
 type tcxTrackpoint struct {
 	Time     string `xml:"Time"`
 	Distance string `xml:"DistanceMeters"`
+	Altitude string `xml:"AltitudeMeters"`
 	Position struct {
 		Latitude  *float64 `xml:"LatitudeDegrees"`
 		Longitude *float64 `xml:"LongitudeDegrees"`
@@ -235,6 +236,11 @@ func parseTCX(file original, requestedSource string) (importFile, error) {
 		}
 		if kind == "run" {
 			normalized.BestEfforts = tcxBestEfforts(item.Laps, start, metres, seconds)
+		}
+		if isTrackKind(kind) || source == "tcx" {
+			// Admins can correct an imported track to hiking after import.
+			normalized.AscentMeters = tcxAscent(item.Laps)
+			normalized.AscentEstimated = normalized.AscentMeters != nil
 		}
 		if source == "zepp" || source == "xiaomi" {
 			normalized.DeviceName = item.deviceName()

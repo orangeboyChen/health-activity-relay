@@ -63,17 +63,17 @@ func (item activity) feedStatus() feedStatus {
 	return classifyRecordForFeed(item.ID, item.Kind, item.DistanceKM, item.DurationMinutes, item.measurements)
 }
 
-// Keep the established display rounding unless it would put a published
-// activity on the wrong side of a feed threshold.
 func feedMetrics(kind string, distanceKM, minutes float64, measured activityMeasurements) (float64, float64) {
-	if classifyForFeed(kind, distanceKM, minutes, activityMeasurements{}) == feedIncluded {
-		return distanceKM, minutes
+	exactMinutes := minutes
+	if measured.durationSeconds > 0 {
+		exactMinutes = measured.durationSeconds / 60
 	}
-	if isFootTrackKind(kind) && measured.distanceKM > 0 {
+	// Keep the established distance precision and use the measured distance
+	// if rounding would put the workout outside the publication thresholds.
+	if isFootTrackKind(kind) && measured.distanceKM > 0 &&
+		(classifyForFeed(kind, distanceKM, minutes, activityMeasurements{}) != feedIncluded ||
+			classifyForFeed(kind, distanceKM, exactMinutes, activityMeasurements{}) != feedIncluded) {
 		distanceKM = measured.distanceKM
 	}
-	if measured.durationSeconds > 0 {
-		minutes = measured.durationSeconds / 60
-	}
-	return distanceKM, minutes
+	return distanceKM, exactMinutes
 }

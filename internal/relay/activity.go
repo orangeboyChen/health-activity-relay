@@ -6,6 +6,7 @@ import (
 	"errors"
 	"math"
 	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -361,40 +362,52 @@ func bestEfforts(splits []split) map[string]int {
 		}
 		points = append(points, next)
 	}
-	total := points[len(points)-1].distance
-	targets := map[string]float64{"5k": 5, "10k": 10, "half": 21.0975, "full": 42.195}
 	result := make(map[string]int)
-	for key, target := range targets {
-		if total+0.001 < target {
+	collectFastestEfforts(result, points, math.Inf(1))
+	return result
+}
+
+var runningEffortTargets = [...]struct {
+	key      string
+	distance float64
+}{{"5k", 5}, {"10k", 10}, {"half", 21.0975}, {"full", 42.195}}
+
+func collectFastestEfforts(result map[string]int, points []effortPoint, reportedKM float64) {
+	total := points[len(points)-1].distance
+	for _, target := range runningEffortTargets {
+		if total+0.001 < target.distance || reportedKM < target.distance {
 			continue
 		}
 		minimum := math.Inf(1)
-		lastStart := max(0, total-target)
+		lastStart := max(0, total-target.distance)
 		for _, p := range points {
-			for _, start := range []float64{p.distance, p.distance - target} {
+			for _, start := range []float64{p.distance, p.distance - target.distance} {
 				start = max(0, min(lastStart, start))
-				duration := effortTime(points, start+target) - effortTime(points, start)
+				duration := effortTime(points, start+target.distance, false) - effortTime(points, start, true)
 				minimum = min(minimum, duration)
 			}
 		}
 		if rounded := math.Round(minimum); rounded > 0 && rounded < float64(math.MaxInt) {
-			result[key] = int(rounded)
+			value := int(rounded)
+			if previous := result[target.key]; previous == 0 || value < previous {
+				result[target.key] = value
+			}
 		}
 	}
-	return result
 }
 
-func effortTime(points []effortPoint, distance float64) float64 {
-	index, _ := slices.BinarySearchFunc(points, distance, func(p effortPoint, target float64) int {
-		switch {
-		case p.distance < target:
-			return -1
-		case p.distance > target:
-			return 1
-		default:
-			return 0
+// Leave at the end of a stop and arrive at its beginning. Stops strictly
+// inside the measured effort still count toward elapsed time.
+func effortTime(points []effortPoint, distance float64, leaving bool) float64 {
+	index := sort.Search(len(points), func(i int) bool {
+		if leaving {
+			return points[i].distance > distance
 		}
+		return points[i].distance >= distance
 	})
+	if leaving && index > 0 && points[index-1].distance == distance {
+		return points[index-1].seconds
+	}
 	switch index {
 	case 0:
 		return 0

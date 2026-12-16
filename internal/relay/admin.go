@@ -31,6 +31,7 @@ type adminService struct {
 	limit   int64
 	zone    *time.Location
 	enqueue enqueueImport
+	blog    *blogDeployment
 }
 
 func newAdmin(store postgresStore, config ManagementConfig, logger *slog.Logger) (*adminService, error) {
@@ -46,7 +47,11 @@ func newAdmin(store postgresStore, config ManagementConfig, logger *slog.Logger)
 		}
 	}
 	u, _ := parseServiceURL(config.Origin)
-	return &adminService{store: store, keys: keys, logger: logger, origin: strings.TrimSuffix(config.Origin, "/"), host: u.Host, limit: config.TCXLimit, zone: zone}, nil
+	blog, err := newBlogDeployment(config.BlogRepository, config.BlogToken)
+	if err != nil {
+		return nil, err
+	}
+	return &adminService{store: store, keys: keys, logger: logger, origin: strings.TrimSuffix(config.Origin, "/"), host: u.Host, limit: config.TCXLimit, zone: zone, blog: blog}, nil
 }
 
 func (a *adminService) mount(root *http.ServeMux) {
@@ -61,6 +66,10 @@ func (a *adminService) mount(root *http.ServeMux) {
 		sub.Handle("GET /admin/"+file, http.StripPrefix("/admin/", http.FileServerFS(files)))
 	}
 	sub.HandleFunc("GET /admin/api/status", a.status)
+	if a.blog != nil {
+		sub.HandleFunc("GET /admin/api/blog-deploy", a.blogDeploy)
+		sub.HandleFunc("POST /admin/api/blog-deploy", a.blogDeploy)
+	}
 	sub.HandleFunc("POST /admin/api/register/begin", a.keys.begin(true))
 	sub.HandleFunc("POST /admin/api/register/finish", a.keys.finish(true))
 	sub.HandleFunc("POST /admin/api/login/begin", a.keys.begin(false))
@@ -131,9 +140,11 @@ func (a *adminService) status(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	enrolled := len(user.keys) > 0
+	signedIn := a.keys.signedIn(r)
 	writeJSON(w, map[string]bool{
-		"signedIn": a.keys.signedIn(r) || (a.keys.openSetup && !enrolled),
+		"signedIn": signedIn || (a.keys.openSetup && !enrolled),
 		"enrolled": enrolled, "canBootstrap": a.keys.bootstrap != "",
+		"blogDeployment": signedIn && a.blog != nil,
 	})
 }
 func (a *adminService) failed(w http.ResponseWriter, err error) {

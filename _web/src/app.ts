@@ -7,6 +7,7 @@ import {
   type Route,
   isActivityDetail,
   isActivityPage,
+  isBlogDeployment,
   isImportID,
   isImportPreview,
   isImportStatus,
@@ -30,6 +31,8 @@ const ui = {
   addKey: element("add-key", HTMLButtonElement),
   auth: element("auth", HTMLElement),
   backToActivities: element("back-to-activities", HTMLAnchorElement),
+  blogDeploy: element("blog-deploy", HTMLButtonElement),
+  blogRun: element("blog-run", HTMLAnchorElement),
   bulkActions: element("bulk-actions", HTMLElement),
   cancel: element("cancel", HTMLButtonElement),
   commit: element("commit", HTMLButtonElement),
@@ -875,6 +878,47 @@ ui.logout.onclick = action(ui.logout, async () => {
   await start();
 });
 
+function watchBlogDeployment(enabled: boolean, signal: AbortSignal): void {
+  ui.blogDeploy.hidden = !enabled;
+  ui.blogRun.hidden = true;
+  ui.blogRun.removeAttribute("href");
+  if (!enabled) return;
+
+  let timer: number | undefined;
+  let revision = 0;
+  signal.addEventListener(
+    "abort",
+    () => {
+      window.clearTimeout(timer);
+    },
+    { once: true },
+  );
+
+  async function refresh(deploy = false): Promise<void> {
+    const request = ++revision;
+    window.clearTimeout(timer);
+    try {
+      const { runURL } = await readJSON("blog-deploy", isBlogDeployment, {
+        method: deploy ? "POST" : "GET",
+        signal,
+      });
+      if (signal.aborted || request !== revision) return;
+      ui.blogDeploy.hidden = runURL !== null;
+      ui.blogRun.hidden = runURL === null;
+      if (runURL === null) ui.blogRun.removeAttribute("href");
+      else ui.blogRun.href = runURL;
+    } catch (error) {
+      if (deploy && !signal.aborted) throw error;
+    } finally {
+      if (!signal.aborted && request === revision)
+        timer = window.setTimeout(() => void refresh(), 10_000);
+    }
+  }
+
+  ui.blogDeploy.onclick = action(ui.blogDeploy, () => refresh(true));
+  void refresh();
+}
+
 async function start() {
   pendingRoute?.abort();
   pendingRoute = new AbortController();
@@ -882,6 +926,7 @@ async function start() {
   const status = await readJSON("status", isSessionStatus, { signal });
   if (signal.aborted) return;
   ui.session.hidden = !status.signedIn;
+  watchBlogDeployment(status.blogDeployment, signal);
   ui.logout.hidden = !status.enrolled;
   ui.workspace.hidden = !status.signedIn;
   ui.auth.hidden = status.signedIn;

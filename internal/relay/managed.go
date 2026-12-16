@@ -29,6 +29,8 @@ type ManagementConfig struct {
 	RPDisplayName  string
 	ActivityZone   string
 	BootstrapToken string
+	BlogRepository string
+	BlogToken      string
 	TCXLimit       int64
 	ImportLegacy   bool
 	OpenSetup      bool
@@ -42,6 +44,7 @@ func ManagementFromEnv(env func(string) string) (ManagementConfig, error) {
 		SecretKey: env("S3_SECRET_KEY"), Origin: env("ADMIN_ORIGIN"),
 		RPID: env("WEBAUTHN_RP_ID"), RPDisplayName: env("WEBAUTHN_RP_DISPLAY_NAME"), ActivityZone: env("ACTIVITY_TIME_ZONE"),
 		BootstrapToken: env("ADMIN_BOOTSTRAP_TOKEN"), TCXLimit: 64 * 1024 * 1024,
+		BlogRepository: env("BLOG_GITHUB_REPOSITORY"), BlogToken: env("BLOG_GITHUB_TOKEN"),
 	}
 	if c.DatabaseURL == "" {
 		return c, nil

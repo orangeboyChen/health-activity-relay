@@ -244,6 +244,7 @@ interface SessionStatus {
   signedIn: boolean;
   enrolled: boolean;
   canBootstrap: boolean;
+  blogDeployment: boolean;
 }
 
 export function isSessionStatus(value: unknown): value is SessionStatus {
@@ -251,7 +252,21 @@ export function isSessionStatus(value: unknown): value is SessionStatus {
     isRecord(value) &&
     typeof value["signedIn"] === "boolean" &&
     typeof value["enrolled"] === "boolean" &&
-    typeof value["canBootstrap"] === "boolean"
+    typeof value["canBootstrap"] === "boolean" &&
+    typeof value["blogDeployment"] === "boolean"
+  );
+}
+
+export function isBlogDeployment(
+  value: unknown,
+): value is { runURL: string | null } {
+  return (
+    isRecord(value) &&
+    (value["runURL"] === null ||
+      (isString(value["runURL"]) &&
+        /^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/actions\/runs\/\d+$/.test(
+          value["runURL"],
+        )))
   );
 }
 

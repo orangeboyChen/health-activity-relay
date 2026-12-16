@@ -44,6 +44,7 @@ Copy `.env.example` to `.env` and fill in the values for your deployment. The ap
 | `ACTIVITY_TIME_ZONE` | IANA time zone used for activity dates and year filters. Defaults to `UTC`. |
 | `ADMIN_OPEN_SETUP` | Allow access to the management page without signing in until the first passkey is enrolled. Keep the page on loopback or behind trusted access when enabled. Defaults to `false`. |
 | `ADMIN_BOOTSTRAP_TOKEN` | One-time token for enrolling the first administrator. Generate it with `openssl rand -hex 32`. |
+| `BLOG_GITHUB_REPOSITORY`, `BLOG_GITHUB_TOKEN` | Optional GitHub repository in `owner/repository` format and a fine-grained token with **Actions: Read and write** for that repository. Set both to enable Pages deployment. |
 | `MAX_TCX_BYTES` | Maximum multipart upload size and total decompressed TCX bytes. Defaults to 64 MiB. |
 | `IMPORT_LEGACY_UPLOADS` | Set to `true` to import the old `DATA_DIR/uploads` archive in journal order at startup. |
 
@@ -53,6 +54,8 @@ permission to create tables and own the relay schema objects. Keep that role
 scoped to the relay database.
 
 Open `/admin/` and use the setup token to create the first passkey. For a loopback-only trial, set `ADMIN_OPEN_SETUP=true` and use **Add a passkey** when you want to protect the page. The first registration closes open setup and disables the setup token. Use **Sign in with a passkey** on subsequent visits. The browser opens the passkey picker directly. Choose the production RP ID before enrolling. Changing it requires enrolling a credential for the new RP ID. Run one replica for browser sessions, which expire after twelve hours and end when the service restarts.
+
+With the GitHub settings configured, sign in with a passkey and select **Deploy to Pages** to run `.github/workflows/deploy.yml` on `main`. The workflow must support `workflow_dispatch`. While a deployment is queued or running, **Deploying…** opens its GitHub Actions run in a new tab. The GitHub token stays on the relay.
 
 In **Import activities**, choose **Xiaomi Mi Fitness** or **Zepp Life** and upload a TCX ZIP or individual TCX files. Xiaomi TCX files can contain Mi Fitness sport codes in their activity notes. The relay retains a device name when a file provides one. Automatic detection also accepts previously supported JoyRun and tagged Zepp Life TCX files. The ZIP from Zepp Life's account data export contains CSV files. Convert that data to TCX before uploading it here. The relay recognizes Zepp Life TCX files with a `Source: Zepp Life cloud; sport type=...` note and assigns their activity types automatically. Unknown Zepp Life sport codes remain available as general workouts with the original type number. The relay preserves workouts without distance or GPS when the sport does not require those measurements.
 

@@ -317,11 +317,25 @@ func applyImport(tx *gorm.DB, source, object string, entry incoming, target stri
 		Columns:   []clause.Column{{Name: "source"}, {Name: "source_id"}},
 		DoUpdates: clause.AssignmentColumns([]string{"original_id"}),
 	}).Create(&link).Error
-	return changed, err
+	if err != nil || item.ID == entry.Item.ID || len(item.BestEfforts) == 0 || source == "health" {
+		return changed, err
+	}
+	// A newly linked TCX may fill missing efforts on the canonical workout.
+	return persistTCXActivity(tx, item.ID, entry.Item)
 }
 
 func (link relaySourceRow) permitsTCXMetadataRefresh(item activity, object string, replaying bool) bool {
-	return (link.Source == "zepp" || link.Source == "xiaomi") && link.ActivityID == item.ID && (!replaying || link.OriginalID == object)
+	if replaying && link.OriginalID != object {
+		return false
+	}
+	switch link.Source {
+	case "tcx":
+		return link.OriginalID == object && len(item.BestEfforts) > 0
+	case "xiaomi", "zepp":
+		return link.ActivityID == item.ID || len(item.BestEfforts) > 0
+	default:
+		return false
+	}
 }
 
 func (previous *activity) applyTCXMetadata(item activity) bool {
@@ -337,9 +351,34 @@ func (previous *activity) applyTCXMetadata(item activity) bool {
 	return true
 }
 
-func refreshTCXMetadata(tx *gorm.DB, link relaySourceRow, item activity, object string) (bool, error) {
+func (previous *activity) applyTCXUpdate(item activity, owner bool) bool {
+	metadataChanged := owner && (item.Source == "zepp" || item.Source == "xiaomi") && previous.applyTCXMetadata(item)
+	if previous.Kind != "run" || len(item.BestEfforts) == 0 {
+		return metadataChanged
+	}
+	distanceTolerance, durationTolerance := activityMergeTolerance(item)
+	if math.Abs(previous.DistanceKM-item.DistanceKM) > distanceTolerance ||
+		math.Abs(previous.DurationMinutes-item.DurationMinutes) > durationTolerance {
+		return metadataChanged
+	}
+	effortsChanged := false
+	for _, target := range runningEffortTargets {
+		seconds := item.BestEfforts[target.key]
+		existing := previous.BestEfforts[target.key]
+		if target.distance <= previous.DistanceKM && seconds > 0 && existing != seconds && (owner || existing == 0) {
+			if previous.BestEfforts == nil {
+				previous.BestEfforts = make(map[string]int)
+			}
+			previous.BestEfforts[target.key] = seconds
+			effortsChanged = true
+		}
+	}
+	return metadataChanged || effortsChanged
+}
+
+func persistTCXActivity(tx *gorm.DB, id string, item activity) (bool, error) {
 	var row relayActivityRow
-	if err := tx.Take(&row, clause.Eq{Column: "id", Value: link.ActivityID}).Error; err != nil {
+	if err := tx.Select("data", "run_distance", "run_seconds").Take(&row, clause.Eq{Column: "id", Value: id}).Error; err != nil {
 		return false, err
 	}
 	var previous activity
@@ -347,18 +386,18 @@ func refreshTCXMetadata(tx *gorm.DB, link relaySourceRow, item activity, object 
 		return false, err
 	}
 	previous.measurements = row.measurements()
-	changed := false
-	if previous.applyTCXMetadata(item) {
-		var err error
-		changed, err = upsertActivity(tx, previous)
-		if err != nil {
-			return false, err
-		}
+	if !previous.applyTCXUpdate(item, id == item.ID) {
+		return false, nil
 	}
-	if object == link.OriginalID {
-		return changed, nil
+	return upsertActivity(tx, previous)
+}
+
+func refreshTCXMetadata(tx *gorm.DB, link relaySourceRow, item activity, object string) (bool, error) {
+	changed, err := persistTCXActivity(tx, link.ActivityID, item)
+	if err != nil || object == link.OriginalID {
+		return changed, err
 	}
-	err := tx.Model(&link).Where(&relaySourceRow{Source: link.Source, SourceID: link.SourceID}).
+	err = tx.Model(&link).Where(&relaySourceRow{Source: link.Source, SourceID: link.SourceID}).
 		Update("original_id", object).Error
 	return changed, err
 }
@@ -506,12 +545,15 @@ func previewTCXMetadata(db *gorm.DB, link relaySourceRow, item activity, object 
 	if err := json.Unmarshal(row.Data, &previous); err != nil {
 		return false, err
 	}
-	return previous.applyTCXMetadata(item), nil
+	return previous.applyTCXUpdate(item, link.ActivityID == item.ID), nil
+}
+
+func activityMergeTolerance(item activity) (distance, minutes float64) {
+	return math.Max(0.2, item.DistanceKM*0.1), math.Max(2, item.DurationMinutes*0.1)
 }
 
 func mergeCandidates(db *gorm.DB, item activity) *gorm.DB {
-	distance := math.Max(0.2, item.DistanceKM*0.1)
-	minutes := math.Max(2, item.DurationMinutes*0.1)
+	distance, minutes := activityMergeTolerance(item)
 	return db.Model(&relayActivityRow{}).Where(
 		clause.Eq{Column: "deleted", Value: false},
 		clause.Eq{Column: "kind", Value: item.Kind},

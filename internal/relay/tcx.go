@@ -35,6 +35,8 @@ type importFile struct {
 }
 
 type tcxTrackpoint struct {
+	Time     string `xml:"Time"`
+	Distance string `xml:"DistanceMeters"`
 	Position struct {
 		Latitude  *float64 `xml:"LatitudeDegrees"`
 		Longitude *float64 `xml:"LongitudeDegrees"`
@@ -48,14 +50,18 @@ type tcxWorkout struct {
 	Creator struct {
 		Name string `xml:"Name"`
 	} `xml:"Creator"`
-	Laps []struct {
-		Start    string  `xml:"StartTime,attr"`
-		Distance float64 `xml:"DistanceMeters"`
-		Seconds  float64 `xml:"TotalTimeSeconds"`
-		Tracks   []struct {
-			Points []tcxTrackpoint `xml:"Trackpoint"`
-		} `xml:"Track"`
-	} `xml:"Lap"`
+	Laps []tcxLap `xml:"Lap"`
+}
+
+type tcxLap struct {
+	Start    string     `xml:"StartTime,attr"`
+	Distance float64    `xml:"DistanceMeters"`
+	Seconds  float64    `xml:"TotalTimeSeconds"`
+	Tracks   []tcxTrack `xml:"Track"`
+}
+
+type tcxTrack struct {
+	Points []tcxTrackpoint `xml:"Trackpoint"`
 }
 
 func (item tcxWorkout) provider() (source, code string) {
@@ -226,6 +232,9 @@ func parseTCX(file original, requestedSource string) (importFile, error) {
 			DistanceKM: metres / 1000, DurationMinutes: seconds / 60,
 			City: workoutCity(nil, route), Route: route,
 			measurements: activityMeasurements{distanceKM: metres / 1000, durationSeconds: seconds},
+		}
+		if kind == "run" {
+			normalized.BestEfforts = tcxBestEfforts(item.Laps, start, metres, seconds)
 		}
 		if source == "zepp" || source == "xiaomi" {
 			normalized.DeviceName = item.deviceName()

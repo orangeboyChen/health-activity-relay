@@ -241,9 +241,13 @@ func changedActivities(current map[string]activity, items []activity) (map[strin
 				item.City = previous.City
 			}
 		}
-		if item.Kind == "run" && previous.Kind == "run" && item.BestEfforts == nil &&
+		if item.Kind == "run" && previous.Kind == "run" && len(previous.BestEfforts) > 0 &&
 			previous.Date.Equal(item.Date) && previous.measurements == item.measurements {
-			item.BestEfforts = previous.BestEfforts
+			// A partial re-export can update some distances without discarding
+			// other efforts backed by the same workout measurements.
+			merged := maps.Clone(previous.BestEfforts)
+			maps.Copy(merged, item.BestEfforts)
+			item.BestEfforts = merged
 		}
 		updates[item.ID] = item
 	}

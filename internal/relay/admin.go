@@ -80,6 +80,8 @@ func (a *adminService) mount(root *http.ServeMux) {
 	sub.HandleFunc("GET /admin/api/activities/{id}/route", a.requireAdmin(a.activityDetail(true)))
 	sub.HandleFunc("PUT /admin/api/activities/{id}/race", a.requireAdmin(a.updateRace))
 	sub.HandleFunc("POST /admin/api/import/preview", a.requireAdmin(a.upload(false)))
+	sub.HandleFunc("GET /admin/api/import/backfill", a.requireAdmin(a.archiveBackfillStatus))
+	sub.HandleFunc("POST /admin/api/import/backfill", a.requireAdmin(a.enqueueArchiveBackfill))
 	sub.HandleFunc("POST /admin/api/import", a.requireAdmin(a.upload(true)))
 	sub.HandleFunc("POST /admin/api/import/{source}/preview", a.requireAdmin(a.upload(false)))
 	sub.HandleFunc("POST /admin/api/import/{source}", a.requireAdmin(a.upload(true)))
@@ -144,7 +146,8 @@ func (a *adminService) status(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, map[string]bool{
 		"signedIn": signedIn || (a.keys.openSetup && !enrolled),
 		"enrolled": enrolled, "canBootstrap": a.keys.bootstrap != "",
-		"blogDeployment": signedIn && a.blog != nil,
+		"blogDeployment":  signedIn && a.blog != nil,
+		"archiveBackfill": a.enqueue != nil,
 	})
 }
 func (a *adminService) failed(w http.ResponseWriter, err error) {
@@ -297,6 +300,34 @@ func parseImportedTCX(files []original, source string) ([]importFile, []fileProb
 	return ready, problems
 }
 
+func (a *adminService) archiveBackfillStatus(w http.ResponseWriter, r *http.Request) {
+	var status relayImportJob
+	err := a.store.db.WithContext(r.Context()).Select("id", "state", "message").
+		Where("source = ?", archiveTCXBackfill).Order("created_at DESC, id DESC").Take(&status).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		writeJSON(w, nil)
+		return
+	}
+	if err != nil {
+		a.failed(w, err)
+		return
+	}
+	writeJSON(w, status)
+}
+
+func (a *adminService) enqueueArchiveBackfill(w http.ResponseWriter, r *http.Request) {
+	if a.enqueue == nil {
+		http.Error(w, "the background import worker is unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	id, err := a.enqueue(r.Context(), importRequest{Source: archiveTCXBackfill, Limit: a.limit}, nil)
+	if err != nil {
+		a.failed(w, err)
+		return
+	}
+	writeQueuedImport(w, id)
+}
+
 func (a *adminService) importStatus(w http.ResponseWriter, r *http.Request) {
 	var status relayImportJob
 	err := a.store.db.WithContext(r.Context()).Select("id", "state", "message").Take(&status, clause.Eq{Column: "id", Value: r.PathValue("id")}).Error
@@ -331,11 +362,15 @@ func (a *adminService) enqueueTCX(w http.ResponseWriter, r *http.Request, source
 			a.failed(w, err)
 			return
 		}
-		w.Header().Set("Content-Type", "application/json")
-		w.Header().Set("Location", "/admin/api/import/"+id)
-		w.WriteHeader(http.StatusAccepted)
-		writeJSON(w, map[string]string{"id": id})
+		writeQueuedImport(w, id)
 	}
+}
+
+func writeQueuedImport(w http.ResponseWriter, id string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Location", "/admin/api/import/"+id)
+	w.WriteHeader(http.StatusAccepted)
+	writeJSON(w, map[string]string{"id": id})
 }
 
 func (a *adminService) upload(commit bool) http.HandlerFunc {

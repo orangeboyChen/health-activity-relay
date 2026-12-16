@@ -7,6 +7,7 @@ import {
   type Route,
   isActivityDetail,
   isActivityPage,
+  isArchiveBackfillStatus,
   isBlogDeployment,
   isImportID,
   isImportPreview,
@@ -28,6 +29,9 @@ function element<T extends Element>(id: string, kind: new () => T): T {
 const ui = {
   activities: element("activities", HTMLElement),
   activityList: element("activity-list", HTMLElement),
+  archiveBackfill: element("archive-backfill", HTMLElement),
+  archiveBackfillButton: element("archive-backfill-button", HTMLButtonElement),
+  archiveBackfillStatus: element("archive-backfill-status", HTMLElement),
   addKey: element("add-key", HTMLButtonElement),
   auth: element("auth", HTMLElement),
   backToActivities: element("back-to-activities", HTMLAnchorElement),
@@ -919,6 +923,61 @@ function watchBlogDeployment(enabled: boolean, signal: AbortSignal): void {
   void refresh();
 }
 
+function watchArchiveBackfill(enabled: boolean, signal: AbortSignal) {
+  const {
+    archiveBackfill,
+    archiveBackfillButton: button,
+    archiveBackfillStatus: notice,
+  } = ui;
+  archiveBackfill.hidden = !enabled;
+  if (!enabled) return;
+  const path = "import/backfill";
+  let timer: number | undefined;
+  signal.addEventListener(
+    "abort",
+    () => {
+      window.clearTimeout(timer);
+    },
+    {
+      once: true,
+    },
+  );
+
+  async function refresh(enqueue = false) {
+    button.disabled = true;
+    try {
+      const job = enqueue
+        ? await readJSON(path, isImportID, { method: "POST", signal })
+        : null;
+      const status = job
+        ? await readJSON(
+            "import/" + encodeURIComponent(job.id),
+            isImportStatus,
+            { signal },
+          )
+        : await readJSON(path, isArchiveBackfillStatus, { signal });
+      if (signal.aborted) return;
+      if (status?.state === "pending") {
+        notice.textContent = "Checking archived TCX files…";
+        timer = window.setTimeout(() => void refresh(), 1000);
+        return;
+      }
+      notice.textContent =
+        status?.state === "complete"
+          ? ("Backfill complete. " + (status.message ?? "")).trim()
+          : (status?.message ??
+            "Calculate missing running best efforts and hiking ascent from archived originals.");
+    } catch (error) {
+      if (signal.aborted) return;
+      showError(error);
+    }
+    button.disabled = false;
+  }
+
+  button.onclick = () => void refresh(true);
+  void refresh();
+}
+
 async function start() {
   pendingRoute?.abort();
   pendingRoute = new AbortController();
@@ -927,6 +986,10 @@ async function start() {
   if (signal.aborted) return;
   ui.session.hidden = !status.signedIn;
   watchBlogDeployment(status.blogDeployment, signal);
+  watchArchiveBackfill(
+    status.signedIn && status.archiveBackfill && routeID === undefined,
+    signal,
+  );
   ui.logout.hidden = !status.enrolled;
   ui.workspace.hidden = !status.signedIn;
   ui.auth.hidden = status.signedIn;

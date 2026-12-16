@@ -172,6 +172,10 @@ func zeppClassification(kind, sport, code string) (string, string) {
 }
 
 func parseTCX(file original, requestedSource string) (importFile, error) {
+	return parseLinkedTCX(file, requestedSource, nil)
+}
+
+func parseLinkedTCX(file original, requestedSource string, linkedKinds map[string]string) (importFile, error) {
 	var doc struct {
 		XMLName    xml.Name     `xml:"TrainingCenterDatabase"`
 		Activities []tcxWorkout `xml:"Activities>Activity"`
@@ -234,10 +238,10 @@ func parseTCX(file original, requestedSource string) (importFile, error) {
 			City: workoutCity(nil, route), Route: route,
 			measurements: activityMeasurements{distanceKM: metres / 1000, durationSeconds: seconds},
 		}
-		if kind == "run" {
+		if kind == "run" || linkedKinds[id] == "run" {
 			normalized.BestEfforts = tcxBestEfforts(item.Laps, start, metres, seconds)
 		}
-		if isTrackKind(kind) || source == "tcx" {
+		if isTrackKind(kind) || source == "tcx" || linkedKinds[id] == "hike" {
 			// Admins can correct an imported track to hiking after import.
 			normalized.AscentMeters = tcxAscent(item.Laps)
 			normalized.AscentEstimated = normalized.AscentMeters != nil

@@ -116,35 +116,51 @@ function isPoint(value: unknown): value is Point {
   return isArray(value, isNumber) && value.length === 2;
 }
 
-interface TrackedActivity extends ActivitySummary {
+export interface ActivityRace {
+  name: string;
+  url?: string;
+}
+
+function isActivityRace(value: unknown): value is ActivityRace {
+  return (
+    isRecord(value) &&
+    isString(value["name"]) &&
+    (value["url"] === undefined || isString(value["url"]))
+  );
+}
+
+interface DetailedActivity extends ActivitySummary {
   title: string;
   durationMinutes: number;
   ascentMeters?: number;
-  route: Route;
+  race?: ActivityRace;
+  route?: Route;
 }
 
-function isTrackedActivity(value: unknown): value is TrackedActivity {
+function isDetailedActivity(value: unknown): value is DetailedActivity {
   if (!isSummary(value)) return false;
   const route = value["route"];
   return (
     isString(value["title"]) &&
     isNumber(value["durationMinutes"]) &&
     (value["ascentMeters"] === undefined || isNumber(value["ascentMeters"])) &&
-    isArray(route, isPoint) &&
-    route.length >= 2
+    (value["race"] === undefined || isActivityRace(value["race"])) &&
+    (route === undefined || (isArray(route, isPoint) && route.length >= 2))
   );
 }
 
-interface ActivityRoute {
-  activity: TrackedActivity;
+interface ActivityDetail {
+  activity: DetailedActivity;
   timeZone: string;
+  deleted?: boolean;
 }
 
-export function isActivityRoute(value: unknown): value is ActivityRoute {
+export function isActivityDetail(value: unknown): value is ActivityDetail {
   return (
     isRecord(value) &&
-    isTrackedActivity(value["activity"]) &&
-    isString(value["timeZone"])
+    isDetailedActivity(value["activity"]) &&
+    isString(value["timeZone"]) &&
+    (value["deleted"] === undefined || typeof value["deleted"] === "boolean")
   );
 }
 

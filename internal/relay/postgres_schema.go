@@ -26,6 +26,8 @@ type relayActivityRow struct {
 	Data         []byte    `gorm:"type:jsonb;not null"`
 	Started      time.Time `gorm:"type:timestamptz;not null;index:relay_activity_timeline,priority:1,sort:desc;index:relay_activity_status_timeline,priority:2,sort:desc;index:relay_activity_kind_status_timeline,priority:3,sort:desc"`
 	Kind         string    `gorm:"type:text;not null;index:relay_activity_kind_status_timeline,priority:1"`
+	RaceName     string    `gorm:"type:text;not null;default:''"`
+	RaceURL      string    `gorm:"type:text;not null;default:''"`
 	KindOverride string    `gorm:"type:text;not null;default:''"`
 	Distance     float64   `gorm:"type:double precision;not null"`
 	Minutes      float64   `gorm:"type:double precision;not null"`

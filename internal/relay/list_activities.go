@@ -132,7 +132,7 @@ func (s postgresStore) list(ctx context.Context, f activityList) ([]byte, error)
 		}
 
 		var rows []relayActivityRow
-		if err := matched.Select("id", "data", "deleted", "hidden", "kind_override").Clauses(activityOrder()).
+		if err := matched.Select("id", "data", "deleted", "hidden", "kind_override", "race_name", "race_url").Clauses(activityOrder()).
 			Limit(f.limit).Offset((page.Page - 1) * f.limit).Find(&rows).Error; err != nil {
 			return err
 		}

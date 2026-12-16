@@ -240,11 +240,18 @@ export function isImportStatus(value: unknown): value is ImportStatus {
   );
 }
 
+export function isArchiveBackfillStatus(
+  value: unknown,
+): value is ImportStatus | null {
+  return value === null || isImportStatus(value);
+}
+
 interface SessionStatus {
   signedIn: boolean;
   enrolled: boolean;
   canBootstrap: boolean;
   blogDeployment: boolean;
+  archiveBackfill: boolean;
 }
 
 export function isSessionStatus(value: unknown): value is SessionStatus {
@@ -253,7 +260,8 @@ export function isSessionStatus(value: unknown): value is SessionStatus {
     typeof value["signedIn"] === "boolean" &&
     typeof value["enrolled"] === "boolean" &&
     typeof value["canBootstrap"] === "boolean" &&
-    typeof value["blogDeployment"] === "boolean"
+    typeof value["blogDeployment"] === "boolean" &&
+    typeof value["archiveBackfill"] === "boolean"
   );
 }
 

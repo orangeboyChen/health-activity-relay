@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -30,15 +31,18 @@ type importRequest struct {
 type enqueueImport func(context.Context, importRequest, []byte) (string, error)
 
 type relayImportJob struct {
-	ID          string    `gorm:"primaryKey;type:text" json:"id"`
-	CreatedAt   time.Time `gorm:"index:relay_import_fifo,priority:2" json:"-"`
-	ReadyAt     time.Time `json:"-"`
-	State       string    `gorm:"index:relay_import_fifo,priority:1;not null" json:"state"`
-	Message     string    `json:"message,omitempty"`
-	Attempts    int       `json:"-"`
-	Source      string    `json:"-"`
-	ContentType string    `json:"-"`
-	Limit       int64     `json:"-"`
+	ID             string    `gorm:"primaryKey;type:text" json:"id"`
+	CreatedAt      time.Time `gorm:"index:relay_import_fifo,priority:2" json:"-"`
+	ReadyAt        time.Time `json:"-"`
+	State          string    `gorm:"index:relay_import_fifo,priority:1;not null" json:"state"`
+	Message        string    `json:"message,omitempty"`
+	Attempts       int       `json:"-"`
+	Source         string    `json:"-"`
+	ContentType    string    `json:"-"`
+	Limit          int64     `json:"-"`
+	ArchiveCursor  string    `json:"-"`
+	ArchiveUpdated int       `json:"-"`
+	ArchiveSkipped int       `json:"-"`
 }
 
 func (relayImportJob) TableName() string { return "relay_import_jobs" }
@@ -55,14 +59,20 @@ type managedImports struct {
 func (q managedImports) enqueue(ctx context.Context, request importRequest, body []byte) (string, error) {
 	job := relayImportJob{ID: rand.Text(), State: importPending, ReadyAt: time.Now(),
 		Source: request.Source, ContentType: request.ContentType, Limit: request.Limit}
-	_, err := q.objects.client.PutObject(ctx, q.objects.bucket, job.key(), bytes.NewReader(body), int64(len(body)),
-		minio.PutObjectOptions{ContentType: "application/octet-stream"})
-	if err != nil {
-		return "", err
-	}
-	if err := q.store.db.WithContext(ctx).Create(&job).Error; err != nil {
-		// A connection failure after COMMIT can be ambiguous, so keep the staged payload.
-		return "", err
+	if job.Source == archiveTCXBackfill {
+		if err := q.store.enqueueArchiveBackfill(ctx, &job); err != nil {
+			return "", err
+		}
+	} else {
+		_, err := q.objects.client.PutObject(ctx, q.objects.bucket, job.key(), bytes.NewReader(body), int64(len(body)),
+			minio.PutObjectOptions{ContentType: "application/octet-stream"})
+		if err != nil {
+			return "", err
+		}
+		if err := q.store.db.WithContext(ctx).Create(&job).Error; err != nil {
+			// A connection failure after COMMIT can be ambiguous, so keep the staged payload.
+			return "", err
+		}
 	}
 	select {
 	case q.wake <- struct{}{}:
@@ -75,9 +85,8 @@ func (q managedImports) claim(ctx context.Context) (job relayImportJob, err erro
 	err = q.store.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var next relayImportJob
 		err := tx.Where(clause.Eq{Column: "state", Value: importPending}).
-			Order(clause.OrderBy{Columns: []clause.OrderByColumn{
-				{Column: clause.Column{Name: "created_at"}},
-				{Column: clause.Column{Name: "id"}},
+			Order(clause.OrderBy{Expression: clause.Expr{
+				SQL: "CASE WHEN source = ? THEN 1 ELSE 0 END, created_at, id", Vars: []any{archiveTCXBackfill},
 			}}).Clauses(clause.Locking{Strength: clause.LockingStrengthUpdate}).Take(&next).Error
 		if errors.Is(err, gorm.ErrRecordNotFound) || (err == nil && next.ReadyAt.After(time.Now())) {
 			return nil
@@ -107,7 +116,10 @@ func readStagedImport(obj io.ReadCloser, limit int64) ([]byte, error) {
 	return body, err
 }
 
-func (q managedImports) process(ctx context.Context, job relayImportJob) error {
+func (q managedImports) process(ctx context.Context, job *relayImportJob) error {
+	if job.Source == archiveTCXBackfill {
+		return q.store.backfillArchivedTCX(ctx, job)
+	}
 	obj, err := q.objects.get(ctx, job.key())
 	if err != nil {
 		return err
@@ -142,12 +154,16 @@ func (q managedImports) runOne(ctx context.Context) bool {
 	}
 	started := time.Now()
 	process, cancel := context.WithTimeout(ctx, 4*time.Minute)
-	err = q.process(process, job)
+	err = q.process(process, &job)
 	cancel()
 
 	state, message := importDone, ""
 	readyAt := time.Now()
 	switch {
+	case errors.Is(err, errArchiveBackfillContinues):
+		state = importPending
+	case err == nil && job.Source == archiveTCXBackfill:
+		message = fmt.Sprintf("Activity updates: %d. Unreadable or unsupported originals: %d.", job.ArchiveUpdated, job.ArchiveSkipped)
 	case errors.Is(err, errInvalidWorkout):
 		state, message = importFailed, "Expected a Health Auto Export Workouts JSON document."
 	case errors.Is(err, errInvalidTCXImport), errors.Is(err, errImportLimit):
@@ -182,12 +198,17 @@ func (q managedImports) runOne(ctx context.Context) bool {
 		return false
 	}
 	if state == importPending {
+		if errors.Is(err, errArchiveBackfillContinues) {
+			return true
+		}
 		q.logger.Warn("background upload will retry", "job_id", job.ID, "source", job.Source,
 			"attempt", job.Attempts, "retry_at", readyAt, "elapsed", time.Since(started), "error", err)
 		return false
 	}
-	if err := q.objects.client.RemoveObject(saveCtx, q.objects.bucket, job.key(), minio.RemoveObjectOptions{}); err != nil {
-		q.logger.Warn("could not remove staged upload", "error", err)
+	if job.Source != archiveTCXBackfill {
+		if err := q.objects.client.RemoveObject(saveCtx, q.objects.bucket, job.key(), minio.RemoveObjectOptions{}); err != nil {
+			q.logger.Warn("could not remove staged upload", "error", err)
+		}
 	}
 	q.logger.Info("background upload processed", "source", job.Source,
 		"state", state, "attempt", job.Attempts, "elapsed", time.Since(started), "error", err)

@@ -208,6 +208,8 @@ func TestManagedActivityLifecycle(t *testing.T) {
 	}
 	check(do("GET", "/admin/api/status", "", nil, "", ""), 200, `"enrolled":false`)
 	check(do("GET", "/admin/api/activities", "", nil, "", ""), 401, "sign in")
+	check(do("GET", "/admin/api/import/backfill", "", nil, "", ""), 401, "sign in")
+	check(do("POST", "/admin/api/import/backfill", "", nil, "", adminOrigin), 401, "sign in")
 	check(do("GET", "/admin/activities/smoke-run-001", "", nil, "", ""), 200, `id="route-detail"`)
 	check(do("GET", "/admin/api/activities/smoke-run-001/route", "", nil, "", ""), 401, "sign in")
 	check(do("GET", "/admin/api/activities/smoke-run-001", "", nil, "", ""), 401, "sign in")

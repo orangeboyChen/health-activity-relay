@@ -63,6 +63,8 @@ For eligible outdoor runs, TCX imports estimate the fastest 5 km, 10 km, half ma
 
 For hikes, the relay estimates cumulative ascent from timed TCX altitude readings and ignores zero-only readings. An existing climb recorded by Health Auto Export takes precedence. Reimporting the currently linked TCX original also adds this estimate to an existing hike.
 
+In **Archived TCX data**, select **Backfill archived metrics** to fill in missing running best efforts and hiking ascent directly from the currently linked originals in RustFS. The job updates activity metadata and leaves the original files and their links intact. It reports unreadable or unsupported originals and can be run again after a storage problem is resolved. The public site reflects these changes after its next successful build.
+
 Preview lists valid activities, duplicates, and unreadable files. When an existing activity has a similar start time, distance, and duration, select it to attach the TCX to that activity or leave the import separate. Confirm to save. Imports keep original TCX files downloadable in the activity list. Activities linked to older JoyRun TCX imports still support **Activity type** corrections. Automatic reimports keep those corrections.
 
 The activity list shows 25 rows per page and filters by type, calendar year, source, and status. An activity linked to multiple sources appears once in each matching source filter. Select a page number or enter a page in the jump field. The filter selections and page are saved in the URL, so refreshing keeps the same view. Open an activity title to edit its race details and view its route when GPS points are available. The browser requests OpenStreetMap tiles for the approximate map area and draws the exact route locally.

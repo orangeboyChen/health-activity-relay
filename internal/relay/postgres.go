@@ -357,14 +357,19 @@ func (item activity) hasLinkableMetrics() bool {
 
 func (previous *activity) applyImportMetadata(item activity, owner bool, kindOverride string) bool {
 	changed := owner && (item.Source == "zepp" || item.Source == "xiaomi") && previous.applyTCXMetadata(item)
+	return previous.applyDerivedMetrics(item, owner, kindOverride) || changed
+}
+
+func (previous *activity) applyDerivedMetrics(item activity, owner bool, kindOverride string) bool {
 	if !item.hasLinkableMetrics() {
-		return changed
+		return false
 	}
 	distanceTolerance, durationTolerance := activityMergeTolerance(item)
 	if math.Abs(previous.DistanceKM-item.DistanceKM) > distanceTolerance ||
 		math.Abs(previous.DurationMinutes-item.DurationMinutes) > durationTolerance {
-		return changed
+		return false
 	}
+	changed := false
 	kind := previous.Kind
 	if kindOverride != "" {
 		kind = kindOverride
@@ -378,7 +383,7 @@ func (previous *activity) applyImportMetadata(item activity, owner bool, kindOve
 			changed = true
 		}
 	}
-	if previous.Kind != "run" || item.Source == "health" {
+	if (kind != "run" && previous.Kind != "run") || item.Source == "health" {
 		return changed
 	}
 	for _, target := range runningEffortTargets {
@@ -618,16 +623,21 @@ func (s postgresStore) download(ctx context.Context, id string) (relayOriginalRo
 	if err != nil {
 		return file, nil, err
 	}
-	reader, err := s.archive.get(ctx, file.Key)
+	body, err := s.openArchivedOriginal(ctx, file.Key)
+	return file, body, err
+}
+
+func (s postgresStore) openArchivedOriginal(ctx context.Context, key string) (io.ReadCloser, error) {
+	reader, err := s.archive.get(ctx, key)
 	if err != nil {
-		return file, nil, err
+		return nil, err
 	}
 	z, err := gzip.NewReader(reader)
 	if err != nil {
 		reader.Close()
-		return file, nil, fmt.Errorf("open archived original: %w", err)
+		return nil, fmt.Errorf("open archived original: %w", err)
 	}
-	return file, &joinedReader{Reader: z, closers: []io.Closer{z, reader}}, nil
+	return &joinedReader{Reader: z, closers: []io.Closer{z, reader}}, nil
 }
 
 type joinedReader struct {

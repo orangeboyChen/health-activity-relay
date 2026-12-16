@@ -34,6 +34,7 @@ type activity struct {
 	Humidity        *float64       `json:"humidityPercent,omitempty"`
 	AirQualityIndex *float64       `json:"airQualityIndex,omitempty"`
 	AscentMeters    *float64       `json:"ascentMeters,omitempty"`
+	AscentEstimated bool           `json:"ascentEstimated,omitempty"`
 	City            *city          `json:"city,omitempty"`
 	Place           string         `json:"place,omitempty"`
 	PlaceEn         string         `json:"placeEn,omitempty"`

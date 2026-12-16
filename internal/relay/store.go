@@ -241,6 +241,10 @@ func changedActivities(current map[string]activity, items []activity) (map[strin
 				item.City = previous.City
 			}
 		}
+		if item.AscentMeters == nil && previous.AscentMeters != nil && previous.Date.Equal(item.Date) &&
+			previous.measurements == item.measurements {
+			item.AscentMeters, item.AscentEstimated = previous.AscentMeters, previous.AscentEstimated
+		}
 		if item.Kind == "run" && previous.Kind == "run" && len(previous.BestEfforts) > 0 &&
 			previous.Date.Equal(item.Date) && previous.measurements == item.measurements {
 			// A partial re-export can update some distances without discarding

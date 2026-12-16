@@ -31,6 +31,7 @@ func activityJSON(row relayActivityRow) (map[string]json.RawMessage, error) {
 			delete(item, "bestEfforts")
 		}
 	}
+	delete(item, "ascentEstimated")
 	if row.RaceName != "" {
 		item["race"], _ = json.Marshal(activityRace{Name: row.RaceName, URL: row.RaceURL})
 	}

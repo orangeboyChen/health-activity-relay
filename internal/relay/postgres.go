@@ -265,8 +265,9 @@ func applyImport(tx *gorm.DB, source, object string, entry incoming, target stri
 		if link.OriginalID != object {
 			candidates[link.OriginalID] = struct{}{}
 		}
-		if link.permitsTCXMetadataRefresh(item, object, replaying) {
-			return refreshTCXMetadata(tx, link, item, object)
+		if link.permitsTCXMetadataRefresh(item, object, replaying) ||
+			(source == "health" && item.AscentMeters != nil && link.ActivityID != item.ID && (!replaying || link.OriginalID == object)) {
+			return refreshImportMetadata(tx, link, item, object)
 		}
 		// A replay can backfill newly supported activities without overwriting
 		// an existing activity with measurements from an older upload.
@@ -317,11 +318,10 @@ func applyImport(tx *gorm.DB, source, object string, entry incoming, target stri
 		Columns:   []clause.Column{{Name: "source"}, {Name: "source_id"}},
 		DoUpdates: clause.AssignmentColumns([]string{"original_id"}),
 	}).Create(&link).Error
-	if err != nil || item.ID == entry.Item.ID || len(item.BestEfforts) == 0 || source == "health" {
+	if err != nil || item.ID == entry.Item.ID || !item.hasLinkableMetrics() {
 		return changed, err
 	}
-	// A newly linked TCX may fill missing efforts on the canonical workout.
-	return persistTCXActivity(tx, item.ID, entry.Item)
+	return persistImportMetadata(tx, item.ID, entry.Item)
 }
 
 func (link relaySourceRow) permitsTCXMetadataRefresh(item activity, object string, replaying bool) bool {
@@ -330,9 +330,9 @@ func (link relaySourceRow) permitsTCXMetadataRefresh(item activity, object strin
 	}
 	switch link.Source {
 	case "tcx":
-		return link.OriginalID == object && len(item.BestEfforts) > 0
+		return link.OriginalID == object && item.hasLinkableMetrics()
 	case "xiaomi", "zepp":
-		return link.ActivityID == item.ID || len(item.BestEfforts) > 0
+		return link.ActivityID == item.ID || item.hasLinkableMetrics()
 	default:
 		return false
 	}
@@ -351,17 +351,36 @@ func (previous *activity) applyTCXMetadata(item activity) bool {
 	return true
 }
 
-func (previous *activity) applyTCXUpdate(item activity, owner bool) bool {
-	metadataChanged := owner && (item.Source == "zepp" || item.Source == "xiaomi") && previous.applyTCXMetadata(item)
-	if previous.Kind != "run" || len(item.BestEfforts) == 0 {
-		return metadataChanged
+func (item activity) hasLinkableMetrics() bool {
+	return item.AscentMeters != nil || (item.Source != "health" && len(item.BestEfforts) > 0)
+}
+
+func (previous *activity) applyImportMetadata(item activity, owner bool, kindOverride string) bool {
+	changed := owner && (item.Source == "zepp" || item.Source == "xiaomi") && previous.applyTCXMetadata(item)
+	if !item.hasLinkableMetrics() {
+		return changed
 	}
 	distanceTolerance, durationTolerance := activityMergeTolerance(item)
 	if math.Abs(previous.DistanceKM-item.DistanceKM) > distanceTolerance ||
 		math.Abs(previous.DurationMinutes-item.DurationMinutes) > durationTolerance {
-		return metadataChanged
+		return changed
 	}
-	effortsChanged := false
+	kind := previous.Kind
+	if kindOverride != "" {
+		kind = kindOverride
+	}
+	canReplaceAscent := previous.AscentMeters == nil ||
+		previous.AscentEstimated && (owner || !item.AscentEstimated)
+	if item.AscentMeters != nil && (owner || kind == "hike") && canReplaceAscent {
+		if previous.AscentMeters == nil || *item.AscentMeters != *previous.AscentMeters ||
+			item.AscentEstimated != previous.AscentEstimated {
+			previous.AscentMeters, previous.AscentEstimated = item.AscentMeters, item.AscentEstimated
+			changed = true
+		}
+	}
+	if previous.Kind != "run" || item.Source == "health" {
+		return changed
+	}
 	for _, target := range runningEffortTargets {
 		seconds := item.BestEfforts[target.key]
 		existing := previous.BestEfforts[target.key]
@@ -370,15 +389,15 @@ func (previous *activity) applyTCXUpdate(item activity, owner bool) bool {
 				previous.BestEfforts = make(map[string]int)
 			}
 			previous.BestEfforts[target.key] = seconds
-			effortsChanged = true
+			changed = true
 		}
 	}
-	return metadataChanged || effortsChanged
+	return changed
 }
 
-func persistTCXActivity(tx *gorm.DB, id string, item activity) (bool, error) {
+func persistImportMetadata(tx *gorm.DB, id string, item activity) (bool, error) {
 	var row relayActivityRow
-	if err := tx.Select("data", "run_distance", "run_seconds").Take(&row, clause.Eq{Column: "id", Value: id}).Error; err != nil {
+	if err := tx.Select("data", "run_distance", "run_seconds", "kind_override").Take(&row, clause.Eq{Column: "id", Value: id}).Error; err != nil {
 		return false, err
 	}
 	var previous activity
@@ -386,14 +405,14 @@ func persistTCXActivity(tx *gorm.DB, id string, item activity) (bool, error) {
 		return false, err
 	}
 	previous.measurements = row.measurements()
-	if !previous.applyTCXUpdate(item, id == item.ID) {
+	if !previous.applyImportMetadata(item, id == item.ID, row.KindOverride) {
 		return false, nil
 	}
 	return upsertActivity(tx, previous)
 }
 
-func refreshTCXMetadata(tx *gorm.DB, link relaySourceRow, item activity, object string) (bool, error) {
-	changed, err := persistTCXActivity(tx, link.ActivityID, item)
+func refreshImportMetadata(tx *gorm.DB, link relaySourceRow, item activity, object string) (bool, error) {
+	changed, err := persistImportMetadata(tx, link.ActivityID, item)
 	if err != nil || object == link.OriginalID {
 		return changed, err
 	}
@@ -538,14 +557,14 @@ func previewTCXMetadata(db *gorm.DB, link relaySourceRow, item activity, object 
 		}
 	}
 	var row relayActivityRow
-	if err := db.Select("data").Take(&row, clause.Eq{Column: "id", Value: link.ActivityID}).Error; err != nil {
+	if err := db.Select("data", "kind_override").Take(&row, clause.Eq{Column: "id", Value: link.ActivityID}).Error; err != nil {
 		return false, err
 	}
 	var previous activity
 	if err := json.Unmarshal(row.Data, &previous); err != nil {
 		return false, err
 	}
-	return previous.applyTCXUpdate(item, link.ActivityID == item.ID), nil
+	return previous.applyImportMetadata(item, link.ActivityID == item.ID, row.KindOverride), nil
 }
 
 func activityMergeTolerance(item activity) (distance, minutes float64) {

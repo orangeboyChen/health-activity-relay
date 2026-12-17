@@ -44,7 +44,7 @@ Copy `.env.example` to `.env` and fill in the values for your deployment. The ap
 | `ACTIVITY_TIME_ZONE` | IANA time zone used for activity dates and year filters. Defaults to `UTC`. |
 | `ADMIN_OPEN_SETUP` | Allow access to the management page without signing in until the first passkey is enrolled. Keep the page on loopback or behind trusted access when enabled. Defaults to `false`. |
 | `ADMIN_BOOTSTRAP_TOKEN` | One-time token for enrolling the first administrator. Generate it with `openssl rand -hex 32`. |
-| `BLOG_GITHUB_REPOSITORY`, `BLOG_GITHUB_TOKEN` | Optional GitHub repository in `owner/repository` format and a fine-grained token with **Actions: Read and write** for that repository. Set both to enable Pages deployment. |
+| `BLOG_GITHUB_REPOSITORY`, `BLOG_GITHUB_TOKEN` | Optional GitHub repository in `owner/repository` format and a fine-grained token with **Actions: Read and write** for that repository. Set both to enable manual and automatic Pages deployment. |
 | `MAX_TCX_BYTES` | Maximum multipart upload size and total decompressed TCX bytes. Defaults to 64 MiB. |
 | `IMPORT_LEGACY_UPLOADS` | Set to `true` to import the old `DATA_DIR/uploads` archive in journal order at startup. |
 
@@ -82,7 +82,7 @@ PostgreSQL stores normalized activities, source links and passkey records. RustF
 3. Add the HTTP header `Authorization` with the value `Bearer YOUR_INGEST_TOKEN`.
 4. Tap **Run Now** to check delivery. Use **Manual Upload** to backfill longer periods. For large exports, shorten the date range or enable **Batch Requests**.
 
-The app's background execution depends on iOS. A successful upload is available for the next site build.
+The app's background execution depends on iOS. In managed mode with the GitHub settings configured, a Workouts JSON upload queues a Pages deployment after it adds an activity to `/activities.json` or changes the data served there. Repeated uploads and updates that only affect hidden, filtered, or private data leave the deployment queue unchanged. Pending changes can share a deployment. If a workflow is already queued or running, the relay waits and dispatches a follow-up so the new build can fetch the updated feed. Pending requests survive a relay restart and failed GitHub requests are retried.
 
 [Health Auto Export REST API setup](https://help.healthyapps.dev/en/health-auto-export/automations/rest-api)
 

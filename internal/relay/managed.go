@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/minio/minio-go/v7"
@@ -111,9 +112,12 @@ func newManaged(ctx context.Context, config Config, c ManagementConfig, logger *
 	if worker {
 		queue := managedImports{store: s, objects: objects, logger: logger, wake: make(chan struct{}, 1)}
 		workerCtx, stop := context.WithCancel(ctx)
-		done := make(chan struct{})
-		go func() {
-			defer close(done)
+		var workers sync.WaitGroup
+		if admin.blog != nil {
+			queue.store.blogFeedKey = []byte(config.IngestToken)
+			workers.Go(func() { runBlogDeployWorker(workerCtx, s.db, admin.blog, logger) })
+		}
+		workers.Go(func() {
 			runImportWorker(workerCtx, queue.wake, func(ctx context.Context) bool {
 				imported := queue.runOne(ctx)
 				removed, err := s.removeUnusedOriginal(ctx)
@@ -122,13 +126,13 @@ func newManaged(ctx context.Context, config Config, c ManagementConfig, logger *
 				}
 				return imported || removed
 			})
-		}()
+		})
 		enqueue = queue.enqueue
 		admin.enqueue = enqueue
 		closeStorage := closeDB
 		closeDB = func() {
 			stop()
-			<-done
+			workers.Wait()
 			closeStorage()
 		}
 	}

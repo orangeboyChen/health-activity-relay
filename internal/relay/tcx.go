@@ -8,6 +8,7 @@ import (
 	"io"
 	"path"
 	"strings"
+	"time"
 )
 
 type original struct {
@@ -35,10 +36,11 @@ type importFile struct {
 }
 
 type tcxTrackpoint struct {
-	Time     string `xml:"Time"`
-	Distance string `xml:"DistanceMeters"`
-	Altitude string `xml:"AltitudeMeters"`
-	Position struct {
+	Time      string `xml:"Time"`
+	Distance  string `xml:"DistanceMeters"`
+	Altitude  string `xml:"AltitudeMeters"`
+	HeartRate string `xml:"HeartRateBpm>Value"`
+	Position  struct {
 		Latitude  *float64 `xml:"LatitudeDegrees"`
 		Longitude *float64 `xml:"LongitudeDegrees"`
 	} `xml:"Position"`
@@ -55,10 +57,12 @@ type tcxWorkout struct {
 }
 
 type tcxLap struct {
-	Start    string     `xml:"StartTime,attr"`
-	Distance float64    `xml:"DistanceMeters"`
-	Seconds  float64    `xml:"TotalTimeSeconds"`
-	Tracks   []tcxTrack `xml:"Track"`
+	Start            string     `xml:"StartTime,attr"`
+	Distance         float64    `xml:"DistanceMeters"`
+	Seconds          float64    `xml:"TotalTimeSeconds"`
+	AverageHeartRate string     `xml:"AverageHeartRateBpm>Value"`
+	MaximumHeartRate string     `xml:"MaximumHeartRateBpm>Value"`
+	Tracks           []tcxTrack `xml:"Track"`
 }
 
 type tcxTrack struct {
@@ -175,35 +179,68 @@ func parseTCX(file original, requestedSource string) (importFile, error) {
 	return parseLinkedTCX(file, requestedSource, nil)
 }
 
-func parseLinkedTCX(file original, requestedSource string, linkedKinds map[string]string) (importFile, error) {
+func tcxDocument(data []byte) ([]tcxWorkout, error) {
 	var doc struct {
 		XMLName    xml.Name     `xml:"TrainingCenterDatabase"`
 		Activities []tcxWorkout `xml:"Activities>Activity"`
 	}
-	if err := xml.Unmarshal(file.Data, &doc); err != nil {
-		return importFile{}, errors.New("invalid TCX file")
+	if err := xml.Unmarshal(data, &doc); err != nil {
+		return nil, errors.New("invalid TCX file")
+	}
+	return doc.Activities, nil
+}
+
+func (item tcxWorkout) identity(requestedSource string) (id, source, kind, title string, start time.Time, err error) {
+	source, code := item.provider()
+	if requestedSource != "" && requestedSource != "tcx" {
+		if source != "" && source != requestedSource {
+			err = errors.New("the TCX activity belongs to a different import source")
+			return
+		}
+		source = requestedSource
+	}
+	if source == "" {
+		source = "tcx"
+	}
+	kind, title = item.classification(source, code)
+	start = parseDate(strings.TrimSpace(item.ID))
+	for _, lap := range item.Laps {
+		if !start.IsZero() {
+			break
+		}
+		start = parseDate(lap.Start)
+	}
+	keyKind := kind
+	if source == "xiaomi" {
+		// Enriching an older export with a sport code can change its kind.
+		keyKind = "workout"
+	}
+	if source == "zepp" && code == "13" {
+		// Match the previous classifier so older imports keep their identity.
+		keyKind = item.sportKind()
+		if keyKind == "" {
+			keyKind = "workout"
+		}
+	}
+	id = source + "-" + start.Format("20060102T150405.999999999Z") + "-" + keyKind
+	return
+}
+
+func parseLinkedTCX(file original, requestedSource string, linkedKinds map[string]string) (importFile, error) {
+	workouts, err := tcxDocument(file.Data)
+	if err != nil {
+		return importFile{}, err
 	}
 	file.Type = "tcx"
 	result := importFile{original: file}
-	for _, item := range doc.Activities {
-		source, code := item.provider()
-		if requestedSource != "" && requestedSource != "tcx" {
-			if source != "" && source != requestedSource {
-				return importFile{}, errors.New("the TCX activity belongs to a different import source")
-			}
-			source = requestedSource
+	for _, item := range workouts {
+		id, source, kind, title, start, err := item.identity(requestedSource)
+		if err != nil {
+			return importFile{}, err
 		}
-		if source == "" {
-			source = "tcx"
-		}
-		kind, title := item.classification(source, code)
-		start := parseDate(strings.TrimSpace(item.ID))
 		var metres, seconds float64
 		var route = []point{}
 		for _, lap := range item.Laps {
-			if start.IsZero() {
-				start = parseDate(lap.Start)
-			}
 			metres += lap.Distance
 			seconds += lap.Seconds
 			for _, track := range lap.Tracks {
@@ -219,19 +256,6 @@ func parseLinkedTCX(file original, requestedSource string, linkedKinds map[strin
 		if kind == "" || start.IsZero() || !validDistance || !positiveFinite(seconds) {
 			continue
 		}
-		keyKind := kind
-		if source == "xiaomi" {
-			// Enriching an older export with a sport code can change its kind.
-			keyKind = "workout"
-		}
-		if source == "zepp" && code == "13" {
-			// Match the previous classifier so an existing import keeps its identity.
-			keyKind = item.sportKind()
-			if keyKind == "" {
-				keyKind = "workout"
-			}
-		}
-		id := source + "-" + start.Format("20060102T150405.999999999Z") + "-" + keyKind
 		normalized := activity{
 			ID: id, Kind: kind, Title: title, Source: source, Date: start,
 			DistanceKM: metres / 1000, DurationMinutes: seconds / 60,

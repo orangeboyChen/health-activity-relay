@@ -28,6 +28,7 @@ type ManagementConfig struct {
 	RPID           string
 	RPDisplayName  string
 	ActivityZone   string
+	MCPReadToken   string
 	BootstrapToken string
 	BlogRepository string
 	BlogToken      string
@@ -39,7 +40,7 @@ type ManagementConfig struct {
 // ManagementFromEnv supports the standalone filesystem relay when DATABASE_URL is absent.
 func ManagementFromEnv(env func(string) string) (ManagementConfig, error) {
 	c := ManagementConfig{
-		DatabaseURL: env("DATABASE_URL"), Endpoint: env("S3_ENDPOINT"),
+		DatabaseURL: env("DATABASE_URL"), MCPReadToken: env("MCP_READ_TOKEN"), Endpoint: env("S3_ENDPOINT"),
 		Bucket: env("S3_BUCKET"), Region: env("S3_REGION"), AccessKey: env("S3_ACCESS_KEY"),
 		SecretKey: env("S3_SECRET_KEY"), Origin: env("ADMIN_ORIGIN"),
 		RPID: env("WEBAUTHN_RP_ID"), RPDisplayName: env("WEBAUTHN_RP_DISPLAY_NAME"), ActivityZone: env("ACTIVITY_TIME_ZONE"),
@@ -47,6 +48,9 @@ func ManagementFromEnv(env func(string) string) (ManagementConfig, error) {
 		BlogRepository: env("BLOG_GITHUB_REPOSITORY"), BlogToken: env("BLOG_GITHUB_TOKEN"),
 	}
 	if c.DatabaseURL == "" {
+		if c.MCPReadToken != "" {
+			return c, errors.New("MCP_READ_TOKEN requires managed storage (DATABASE_URL)")
+		}
 		return c, nil
 	}
 	if raw := env("MAX_TCX_BYTES"); raw != "" {
@@ -83,6 +87,9 @@ func newManaged(ctx context.Context, config Config, c ManagementConfig, logger *
 	}
 	if c.BootstrapToken != "" && (c.BootstrapToken == config.IngestToken || c.BootstrapToken == config.ReadToken) {
 		return nil, nil, errors.New("the administrator setup token must be different from the relay API tokens")
+	}
+	if token := c.MCPReadToken; token != "" && (!validToken(token) || token == config.IngestToken || token == config.ReadToken || token == c.BootstrapToken || token == c.BlogToken) {
+		return nil, nil, errors.New("MCP_READ_TOKEN must be a separate token without whitespace")
 	}
 	objects, err := newS3Archive(c)
 	if err != nil {
@@ -134,6 +141,7 @@ func newManaged(ctx context.Context, config Config, c ManagementConfig, logger *
 	}
 	mux := relayMux(config, logger, s, enqueue)
 	admin.mount(mux)
+	mountTrainingMCP(mux, c.MCPReadToken, trainingMCPStore{s, config.MaxBodyBytes, c.TCXLimit}, logger)
 	return mux, closeDB, nil
 }
 

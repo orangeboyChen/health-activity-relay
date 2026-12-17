@@ -25,7 +25,7 @@ type trainingRange struct {
 	Axis       string   `json:"axis,omitempty" jsonschema:"elapsed_s (default) or distance_m"`
 	From       float64  `json:"from,omitempty" jsonschema:"Inclusive lower bound in axis units"`
 	To         *float64 `json:"to,omitempty" jsonschema:"Exclusive upper bound in axis units"`
-	Step       float64  `json:"step,omitempty" jsonschema:"Optional sample spacing in axis units. Zero keeps source samples"`
+	Step       float64  `json:"step,omitempty" jsonschema:"Optional sample spacing in axis units. Step counts are summed per bucket. Zero keeps source samples"`
 	IncludeGPS bool     `json:"include_gps,omitempty" jsonschema:"Include GPS latitude and longitude in position samples"`
 	Offset     int      `json:"offset,omitempty" jsonschema:"Page offset returned by a previous call with the same arguments"`
 }
@@ -49,11 +49,11 @@ func mountTrainingMCP(mux *http.ServeMux, token string, store trainingRepository
 		page, err := store.searchTraining(ctx, input)
 		return nil, &page, trainingToolError(logger, err)
 	})
-	mcp.AddTool(server, tool("get_activity", "Read a workout summary including available heart rate, ascent, and recorded laps or splits."), func(ctx context.Context, _ *mcp.CallToolRequest, input trainingID) (*mcp.CallToolResult, *trainingActivity, error) {
+	mcp.AddTool(server, tool("get_activity", "Read a workout summary with available heart rate, ascent, running cadence, steps, energy, effort, and recorded laps or splits."), func(ctx context.Context, _ *mcp.CallToolRequest, input trainingID) (*mcp.CallToolResult, *trainingActivity, error) {
 		item, err := loadTrainingActivity(ctx, store, input)
 		return nil, &item, trainingToolError(logger, err)
 	})
-	mcp.AddTool(server, tool("get_activity_series", "Read separately timestamped heart rate and route/altitude samples. Use elapsed time or request distance_m to align altitude and heart rate along the route. GPS coordinates and their reference system are optional."), func(ctx context.Context, _ *mcp.CallToolRequest, input trainingRange) (*mcp.CallToolResult, *trainingSeries, error) {
+	mcp.AddTool(server, tool("get_activity_series", "Read timestamped heart rate, step counts, and route samples with altitude, speed, and cadence when available. Use elapsed time or distance_m to align the streams. GPS coordinates are optional."), func(ctx context.Context, _ *mcp.CallToolRequest, input trainingRange) (*mcp.CallToolResult, *trainingSeries, error) {
 		if err := input.validate(); err != nil {
 			return nil, nil, err
 		}
@@ -94,6 +94,8 @@ func loadTrainingActivity(ctx context.Context, store trainingRepository, input t
 		item.AvgHeartRate = original.AvgHeartRate
 		item.MaxHeartRate = original.MaxHeartRate
 		item.Splits = original.Splits
+		item.Segments = original.Segments
+		item.Recorded = original.Recorded
 		item.PauseEvents = original.PauseEvents
 		item.ExportSource = original.Source
 	}

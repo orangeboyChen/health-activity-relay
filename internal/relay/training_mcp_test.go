@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -22,11 +23,23 @@ const healthTrainingFixture = `{"data":{"workouts":[
 	 "start":"2025-04-03 00:01:00 +0800","end":"2025-04-03 00:08:00 +0800","duration":390,
 	 "distance":{"qty":1.2,"units":"km"},"elevationUp":{"qty":15,"units":"m"},
 	 "events":[{"type":"pause","start":"2025-04-03 00:02:00 +0800"},{"type":"segment","start":"2025-04-03 00:03:00 +0800"},{"type":"resume","start":"2025-04-03 00:03:00 +0800"}],
+	 "stepCadence":{"qty":171,"units":"count/min"},
+	 "stepCount":[{"date":"2025-04-03 00:01:04 +0800","qty":3,"units":"count"},
+	              {"date":"2025-04-03 00:01:00 +0800","qty":2,"units":"count"},
+	              {"date":"2025-04-03 00:01:02 +0800","qty":4,"units":"count"},
+	              {"date":"invalid","qty":99,"units":"count"}],
+	 "speed":{"qty":10.8,"units":"km/hr"},
+	 "activeEnergyBurned":{"qty":120,"units":"kJ"},
+	 "effortScore":{"qty":6,"units":"appleEffortScore"},
 	 "heartRate":{"avg":{"qty":140,"units":"count/min"},"max":{"qty":162,"units":"count/min"}},
 	 "heartRateData":[{"date":"2025-04-03 00:01:02 +0800","Avg":138,"Min":137,"Max":140},
 	                  {"date":"2025-04-03 00:01:07 +0800","Avg":151,"Min":150,"Max":151}],
-	 "route":[{"timestamp":"2025-04-03 00:01:00 +0800","latitude":1,"longitude":2,"altitude":-2,"verticalAccuracy":4},
-	          {"timestamp":"2025-04-03 00:01:05 +0800","latitude":1.0001,"longitude":2,"altitude":1}],
+	 "route":[{"timestamp":"2025-04-03 00:01:00 +0800","latitude":1,"longitude":2,"altitude":-2,"verticalAccuracy":4,"speed":3.2},
+	          {"timestamp":"2025-04-03 00:01:05 +0800","latitude":1.0001,"longitude":2,"altitude":1,"speed":-1}],
+	 "segments":[{"start":"2025-04-03 00:01:05 +0800","end":"2025-04-03 00:02:05 +0800",
+	              "elapsedDuration":60,"activeDuration":55,"metrics":{"distance":{"qty":200,"units":"m"},
+	              "speed":{"qty":3.5,"units":"m/s"},"activeEnergy":{"qty":1,"units":"kcal"},
+	              "heartRateMinimum":{"qty":130,"units":"bpm"},"paceKilometre":{"qty":275,"units":"s/km"}}}],
 	 "splits":[{"targetDistance":{"qty":1,"units":"km"},"items":[{"elapsedDuration":320,"activeDuration":300,
 	           "metrics":{"distance":{"qty":1,"units":"km"},"heartRateAverage":{"qty":145,"units":"count/min"}}}]}]}
 ]}}`
@@ -164,6 +177,80 @@ func TestTrainingMCPToolsAndAuthorization(t *testing.T) {
 	result, err := session.CallTool(t.Context(), &mcp.CallToolParams{Name: "search_activities", Arguments: trainingSearch{From: "invalid"}})
 	if err != nil || !result.IsError {
 		t.Fatalf("invalid search: %v (%v)", result, err)
+	}
+}
+
+func TestTrainingMCPRecordedMetricsAndStepBuckets(t *testing.T) {
+	data, err := parseHealthTraining([]byte(healthTrainingFixture), "private-short-run")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mux := http.NewServeMux()
+	mountTrainingMCP(mux, testMCPToken, mockTrainingRepository{data: data}, slog.Default())
+	session := trainingClient(t, mux)
+	id := trainingID{ActivityID: "private-short-run"}
+	detail := callTraining[trainingActivity](t, session, "get_activity", id)
+	rec := detail.Recorded
+	if rec == nil || !equalMeasurement(rec.Cadence, 171) || !equalMeasurement(rec.TotalSteps, 9) ||
+		!equalMeasurement(rec.Speed, 3) || !equalMeasurement(rec.Effort, 6) || !equalMeasurement(rec.Energy, 120) {
+		t.Fatalf("recorded summary: %+v", rec)
+	}
+	if len(detail.Segments) != 1 {
+		t.Fatalf("recorded segments: %+v", detail.Segments)
+	}
+	s := detail.Segments[0]
+	if !equalMeasurement(s.StartSeconds, 5) || !equalMeasurement(s.EndSeconds, 65) ||
+		!equalMeasurement(s.MinHeartRate, 130) || !equalMeasurement(s.Pace, 275) || !equalMeasurement(s.Speed, 3.5) || !equalMeasurement(s.Energy, 4.184) {
+		t.Fatalf("recorded segment: %+v", s)
+	}
+	raw := callTraining[trainingSeries](t, session, "get_activity_series", trainingRange{trainingID: id})
+	if len(raw.StepCounts) != 3 || raw.StepCounts[0].Elapsed != 0 || raw.StepCounts[1].Elapsed != 2 ||
+		raw.StepCounts[2].Elapsed != 4 || raw.Positions[0].Speed == nil || raw.Positions[1].Speed != nil ||
+		!equalMeasurement(raw.Positions[0].Speed, 3.2) {
+		t.Fatalf("raw series: %+v", raw)
+	}
+	window := callTraining[trainingSeries](t, session, "get_activity_series", trainingRange{trainingID: id, Step: 3})
+	if len(window.StepCounts) != 2 || window.StepCounts[0].Steps != 6 || window.StepCounts[0].SampleCount != 2 ||
+		window.StepCounts[1].Steps != 3 || window.StepCounts[1].Elapsed != 4 {
+		t.Fatalf("step bucket lost recorded counts: %+v", window.StepCounts)
+	}
+	distance := callTraining[trainingSeries](t, session, "get_activity_series", trainingRange{trainingID: id, Axis: "distance_m", Step: 20})
+	if len(distance.StepCounts) != 1 || distance.StepCounts[0].Steps != 9 || !equalMeasurement(distance.StepCounts[0].Distance, 0) {
+		t.Fatalf("distance step bucket: %+v", distance.StepCounts)
+	}
+	other, err := parseHealthTraining([]byte(healthTrainingFixture), "other-workout")
+	if err != nil || other.Recorded != nil || len(other.series(trainingRange{}).StepCounts) != 0 {
+		t.Fatalf("absent metrics: %+v (%v)", other, err)
+	}
+}
+
+func equalMeasurement(got *float64, want float64) bool {
+	return got != nil && math.Abs(*got-want) < 1e-9
+}
+
+func TestTrainingZeppCadenceUsesTaggedStepRate(t *testing.T) {
+	withCadence := strings.Replace(tcxTrainingFixture, `<AltitudeMeters>14</AltitudeMeters>`,
+		`<AltitudeMeters>14</AltitudeMeters><Extensions><TPX xmlns="http://www.garmin.com/xmlschemas/ActivityExtension/v2"><RunCadence>168</RunCadence></TPX></Extensions>`, 1)
+	tagged := strings.Replace(withCadence, "</Activity>", "<Notes>Source: Zepp Life cloud; sport type=1</Notes></Activity>", 1)
+	for _, testcase := range []struct {
+		content string
+		expect  bool
+	}{{tagged, true}, {withCadence, false}} {
+		file := original{Data: []byte(testcase.content)}
+		parsed, err := parseTCX(file, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		entry := parsed.Workouts[0]
+		data, err := parseTrainingOriginal(file.Data, "tcx", relaySourceRow{Source: entry.Source, SourceID: entry.Key})
+		if err != nil {
+			t.Fatal(err)
+		}
+		samples := data.series(trainingRange{}).Positions
+		if len(samples) != 3 || (testcase.expect && !equalMeasurement(samples[1].Cadence, 168)) ||
+			(!testcase.expect && samples[1].Cadence != nil) {
+			t.Fatalf("cadence sample: %+v", samples)
+		}
 	}
 }
 

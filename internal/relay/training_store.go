@@ -41,20 +41,22 @@ const trainingSummaryColumns = `id, kind, started, distance, minutes, run_distan
 	jsonb_build_object('title', data->'title', 'source', data->'source', 'ascentMeters', data->'ascentMeters') AS data`
 
 type trainingActivity struct {
-	ID             string               `json:"activity_id"`
-	Kind           string               `json:"kind"`
-	Started        time.Time            `json:"started_at"`
-	Title          string               `json:"title,omitempty"`
-	Source         string               `json:"source,omitempty"`
-	ExportSource   string               `json:"export_source,omitempty"`
-	Distance       *float64             `json:"distance_m"`
-	Duration       float64              `json:"duration_s"`
-	Ascent         *float64             `json:"ascent_m"`
-	ElapsedSeconds *float64             `json:"elapsed_s,omitempty"`
-	AvgHeartRate   *float64             `json:"avg_heart_rate_bpm,omitempty"`
-	MaxHeartRate   *float64             `json:"max_heart_rate_bpm,omitempty"`
-	Splits         []trainingSplit      `json:"splits,omitempty"`
-	PauseEvents    []trainingPauseEvent `json:"pause_events,omitempty"`
+	ID             string                   `json:"activity_id"`
+	Kind           string                   `json:"kind"`
+	Started        time.Time                `json:"started_at"`
+	Title          string                   `json:"title,omitempty"`
+	Source         string                   `json:"source,omitempty"`
+	ExportSource   string                   `json:"export_source,omitempty"`
+	Distance       *float64                 `json:"distance_m"`
+	Duration       float64                  `json:"duration_s"`
+	Ascent         *float64                 `json:"ascent_m"`
+	ElapsedSeconds *float64                 `json:"elapsed_s,omitempty"`
+	AvgHeartRate   *float64                 `json:"avg_heart_rate_bpm,omitempty"`
+	MaxHeartRate   *float64                 `json:"max_heart_rate_bpm,omitempty"`
+	Splits         []trainingSplit          `json:"splits,omitempty"`
+	Segments       []trainingSplit          `json:"segments,omitempty"`
+	Recorded       *trainingRecordedMetrics `json:"recorded_metrics,omitempty"`
+	PauseEvents    []trainingPauseEvent     `json:"pause_events,omitempty"`
 }
 
 func (in trainingID) validate() error {

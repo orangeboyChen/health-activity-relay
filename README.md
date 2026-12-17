@@ -93,24 +93,30 @@ bearer_token_env_var = "MCP_READ_TOKEN"
 | Tool | Inputs and result |
 | --- | --- |
 | `search_activities` | Filter by `kinds`, `source`, `date_from`, `date_to`, and optional min/max distance or duration. Pass `next_cursor` as `cursor` to continue with the same filters. Hidden and below-publication-threshold activities are included. |
-| `get_activity` | Pass an `activity_id` to read the summary and available recorded timing, heart-rate summary, laps or splits, and explicit pause events. |
-| `get_activity_series` | Pass an `activity_id` to read separately timestamped `positions` and `heart_rate`. Optionally set `axis` (`elapsed_s` or `distance_m`), `from` (inclusive), `to` (exclusive), and `step` in axis units. A positive step selects the first recorded sample in each occupied bucket. Use `include_gps: true` to return coordinates, horizontal accuracy, and their reference system. Pass `next_offset` as `offset` with otherwise identical arguments to read up to 250 more samples per stream. |
+| `get_activity` | Pass an `activity_id` to read the summary and available recorded timing, heart rate, average cadence, total steps, active energy, Apple effort score, and detailed splits and segments. |
+| `get_activity_series` | Pass an `activity_id` to read separately timestamped `positions`, `heart_rate`, and `step_count` samples. Optionally set `axis` (`elapsed_s` or `distance_m`), `from` (inclusive), `to` (exclusive), and `step` in axis units. A positive step keeps the first position and heart-rate sample and sums step counts in each occupied bucket. Use `include_gps: true` to return coordinates, horizontal accuracy, and their reference system. Pass `next_offset` as `offset` with otherwise identical arguments to read up to 250 more samples per stream. |
 
 Search dates use `YYYY-MM-DD` in Asia/Shanghai with an inclusive start and an
 exclusive end. Distances, elevations and accuracies are in meters, time values
-are in seconds, and heart rate is in bpm. The two streams share a workout start
+are in seconds, speed is in meters per second, cadence is in steps per minute,
+active energy is in kilojoules, and heart rate is in bpm. The streams share a workout start
 and preserve their own sample times. No heart rate is fabricated between
 measurements. In distance mode a heart-rate sample needs a known distance at
 its time or two nearby distance samples to locate it. `distance_source`
 identifies device measurements or a GPS estimate. Unavailable sample fields
 are null or omitted. When coordinates are returned, `coordinate_system` is
 `wgs84` for Health Auto Export routes and `unknown` for TCX routes. The relay
-keeps the original coordinates.
+keeps the original coordinates. Step-count buckets include the number of recorded
+samples. Missing buckets are omitted. Recorded metrics are available when supplied
+by the linked export. Tagged Zepp Life TCX exports can provide recorded cadence
+in their trackpoints.
 
 For hill analysis, request a `distance_m` range and compare the altitude profile
 with the heart-rate samples at their matching distances. Heart-rate values
 retain their measured timestamps. The relay only estimates which distance
-corresponds to a measurement when nearby distance points are available.
+corresponds to a measurement when nearby distance points are available. Use
+recorded speeds or split pace together with step counts to compare stride
+patterns and pacing between segments.
 
 The tools read existing Health Auto Export JSON and TCX originals on demand,
 so archived workouts can be queried without a reimport. When there are multiple

@@ -14,6 +14,8 @@ import (
 )
 
 type trainingSplit struct {
+	StartSeconds    *float64 `json:"start_s,omitempty"`
+	EndSeconds      *float64 `json:"end_s,omitempty"`
 	TargetDistance  *float64 `json:"target_distance_m,omitempty"`
 	Distance        *float64 `json:"distance_m"`
 	ActiveSeconds   *float64 `json:"active_s"`
@@ -21,6 +23,10 @@ type trainingSplit struct {
 	ReportedSeconds *float64 `json:"reported_s,omitempty"`
 	AvgHeartRate    *float64 `json:"avg_heart_rate_bpm"`
 	MaxHeartRate    *float64 `json:"max_heart_rate_bpm"`
+	MinHeartRate    *float64 `json:"min_heart_rate_bpm,omitempty"`
+	Speed           *float64 `json:"speed_mps,omitempty"`
+	Pace            *float64 `json:"pace_s_per_km,omitempty"`
+	Energy          *float64 `json:"active_energy_kj,omitempty"`
 }
 
 type trainingPosition struct {
@@ -28,6 +34,8 @@ type trainingPosition struct {
 	Distance           *float64 `json:"distance_m"`
 	Altitude           *float64 `json:"altitude_m"`
 	AltitudeAccuracy   *float64 `json:"vertical_accuracy_m,omitempty"`
+	Speed              *float64 `json:"speed_mps,omitempty"`
+	Cadence            *float64 `json:"cadence_spm,omitempty"`
 	Latitude           *float64 `json:"latitude,omitempty"`
 	Longitude          *float64 `json:"longitude,omitempty"`
 	HorizontalAccuracy *float64 `json:"horizontal_accuracy_m,omitempty"`
@@ -39,6 +47,21 @@ type trainingHeartRate struct {
 	Average  *float64 `json:"avg_bpm"`
 	Minimum  *float64 `json:"min_bpm"`
 	Maximum  *float64 `json:"max_bpm"`
+}
+
+type trainingStepCount struct {
+	Elapsed     float64  `json:"elapsed_s"`
+	Distance    *float64 `json:"distance_m,omitempty"`
+	Steps       float64  `json:"steps"`
+	SampleCount int      `json:"sample_count"`
+}
+
+type trainingRecordedMetrics struct {
+	Cadence    *float64 `json:"avg_cadence_spm,omitempty"`
+	TotalSteps *float64 `json:"total_steps,omitempty"`
+	Speed      *float64 `json:"speed_mps,omitempty"`
+	Energy     *float64 `json:"active_energy_kj,omitempty"`
+	Effort     *float64 `json:"apple_effort_score,omitempty"`
 }
 
 type trainingPauseEvent struct {
@@ -53,8 +76,11 @@ type trainingOriginal struct {
 	AvgHeartRate   *float64
 	MaxHeartRate   *float64
 	Splits         []trainingSplit
+	Segments       []trainingSplit
+	Recorded       *trainingRecordedMetrics
 	Positions      []trainingPosition
 	HeartRate      []trainingHeartRate
+	StepCounts     []trainingStepCount
 	DistanceSource string
 	PauseEvents    []trainingPauseEvent
 }
@@ -66,6 +92,7 @@ type trainingSeries struct {
 	CoordinateSystem string              `json:"coordinate_system,omitempty" jsonschema:"Horizontal coordinate reference for GPS positions: wgs84 or unknown"`
 	Positions        []trainingPosition  `json:"positions"`
 	HeartRate        []trainingHeartRate `json:"heart_rate"`
+	StepCounts       []trainingStepCount `json:"step_count,omitempty"`
 	NextOffset       *int                `json:"next_offset,omitempty"`
 }
 
@@ -91,7 +118,7 @@ func trainingTCXMetric(raw string) *float64 {
 	return trainingPositive(value)
 }
 
-func trainingAccuracy(value *float64) *float64 {
+func trainingNonnegative(value *float64) *float64 {
 	if value != nil && *value >= 0 {
 		return value
 	}
@@ -102,6 +129,16 @@ func trainingMetres(value quantity) *float64 {
 	km, valid := value.convert(distanceUnits)
 	if valid {
 		return trainingPositive(km * 1000)
+	}
+	return nil
+}
+
+var trainingSpeedUnits = map[string]float64{"m/s": 1, "km/hr": 1.0 / 3.6, "km/h": 1.0 / 3.6, "mi/hr": 0.44704}
+var trainingEnergyUnits = map[string]float64{"kJ": 1, "kcal": 4.184}
+
+func trainingQuantity(value quantity, units map[string]float64) *float64 {
+	if n, valid := value.convert(units); valid && n <= 1e100 {
+		return &n
 	}
 	return nil
 }
@@ -133,6 +170,10 @@ type healthTrainingWorkout struct {
 	End          string   `json:"end"`
 	AvgHeartRate quantity `json:"avgHeartRate"`
 	MaxHeartRate quantity `json:"maxHeartRate"`
+	Cadence      quantity `json:"stepCadence"`
+	Speed        quantity `json:"speed"`
+	Energy       quantity `json:"activeEnergyBurned"`
+	Effort       quantity `json:"effortScore"`
 	HeartRate    struct {
 		Avg quantity `json:"avg"`
 		Max quantity `json:"max"`
@@ -141,6 +182,7 @@ type healthTrainingWorkout struct {
 		coordinate
 		Timestamp          string   `json:"timestamp"`
 		Altitude           *float64 `json:"altitude"`
+		Speed              *float64 `json:"speed"`
 		VerticalAccuracy   *float64 `json:"verticalAccuracy"`
 		HorizontalAccuracy *float64 `json:"horizontalAccuracy"`
 	} `json:"route"`
@@ -158,18 +200,50 @@ type healthTrainingWorkout struct {
 		quantity
 		Date string `json:"date"`
 	} `json:"walkingAndRunningDistance"`
+	StepCounts []struct {
+		quantity
+		Date string `json:"date"`
+	} `json:"stepCount"`
 	Splits []struct {
-		Target quantity `json:"targetDistance"`
-		Items  []struct {
-			Elapsed float64 `json:"elapsedDuration"`
-			Active  float64 `json:"activeDuration"`
-			Metrics struct {
-				Distance     quantity `json:"distance"`
-				HeartAverage quantity `json:"heartRateAverage"`
-				HeartMaximum quantity `json:"heartRateMaximum"`
-			} `json:"metrics"`
-		} `json:"items"`
+		Target quantity                `json:"targetDistance"`
+		Items  []healthTrainingSegment `json:"items"`
 	} `json:"splits"`
+	Segments []healthTrainingSegment `json:"segments"`
+}
+
+type healthTrainingSegment struct {
+	Start   string  `json:"start"`
+	End     string  `json:"end"`
+	Elapsed float64 `json:"elapsedDuration"`
+	Active  float64 `json:"activeDuration"`
+	Metrics struct {
+		Distance     quantity `json:"distance"`
+		HeartAverage quantity `json:"heartRateAverage"`
+		HeartMaximum quantity `json:"heartRateMaximum"`
+		HeartMinimum quantity `json:"heartRateMinimum"`
+		Speed        quantity `json:"speed"`
+		Pace         quantity `json:"paceKilometre"`
+		Energy       quantity `json:"activeEnergy"`
+	} `json:"metrics"`
+}
+
+func (part healthTrainingSegment) training(start time.Time) trainingSplit {
+	m := part.Metrics
+	result := trainingSplit{
+		Distance: trainingMetres(m.Distance), ElapsedSeconds: trainingPositive(part.Elapsed), ActiveSeconds: trainingPositive(part.Active),
+		AvgHeartRate: trainingMetric(m.HeartAverage.Value), MaxHeartRate: trainingMetric(m.HeartMaximum.Value), MinHeartRate: trainingMetric(m.HeartMinimum.Value),
+		Speed: trainingQuantity(m.Speed, trainingSpeedUnits), Energy: trainingQuantity(m.Energy, trainingEnergyUnits),
+	}
+	if m.Pace.Units == "s/km" {
+		result.Pace = trainingMetric(m.Pace.Value)
+	}
+	if elapsed, valid := trainingElapsed(start, part.Start); valid {
+		result.StartSeconds = &elapsed
+	}
+	if elapsed, valid := trainingElapsed(start, part.End); valid {
+		result.EndSeconds = &elapsed
+	}
+	return result
 }
 
 func parseHealthTraining(raw []byte, id string) (trainingOriginal, error) {
@@ -220,19 +294,22 @@ func (item healthTrainingWorkout) training() trainingOriginal {
 		}
 	}
 	for _, split := range item.Splits {
+		target := trainingMetres(split.Target)
 		for _, lap := range split.Items {
-			data.Splits = append(data.Splits, trainingSplit{
-				TargetDistance: trainingMetres(split.Target), Distance: trainingMetres(lap.Metrics.Distance),
-				ElapsedSeconds: trainingPositive(lap.Elapsed), ActiveSeconds: trainingPositive(lap.Active),
-				AvgHeartRate: trainingMetric(lap.Metrics.HeartAverage.Value), MaxHeartRate: trainingMetric(lap.Metrics.HeartMaximum.Value),
-			})
+			entry := lap.training(start)
+			entry.TargetDistance = target
+			data.Splits = append(data.Splits, entry)
 		}
 	}
+	for _, part := range item.Segments {
+		data.Segments = append(data.Segments, part.training(start))
+	}
+	data.addStepSamples(item)
 	for _, p := range item.Route {
 		if elapsed, valid := trainingElapsed(start, p.Timestamp); valid {
 			position := trainingPosition{
-				Elapsed: elapsed, Altitude: p.Altitude, AltitudeAccuracy: trainingAccuracy(p.VerticalAccuracy),
-				HorizontalAccuracy: trainingAccuracy(p.HorizontalAccuracy),
+				Elapsed: elapsed, Altitude: p.Altitude, AltitudeAccuracy: trainingNonnegative(p.VerticalAccuracy),
+				HorizontalAccuracy: trainingNonnegative(p.HorizontalAccuracy), Speed: trainingNonnegative(p.Speed),
 			}
 			position.setGPS(p.coordinate)
 			data.Positions = append(data.Positions, position)
@@ -254,6 +331,35 @@ func (item healthTrainingWorkout) training() trainingOriginal {
 		data.DistanceSource = "gps_estimate"
 	}
 	return data
+}
+
+func (data *trainingOriginal) addStepSamples(item healthTrainingWorkout) {
+	recorded := trainingRecordedMetrics{
+		Speed:  trainingQuantity(item.Speed, trainingSpeedUnits),
+		Energy: trainingQuantity(item.Energy, trainingEnergyUnits),
+	}
+	if item.Cadence.Units == "count/min" || item.Cadence.Units == "steps/min" {
+		recorded.Cadence = trainingMetric(item.Cadence.Value)
+	}
+	if item.Effort.Units == "appleEffortScore" && item.Effort.Value != nil && *item.Effort.Value >= 1 && *item.Effort.Value <= 10 {
+		recorded.Effort = item.Effort.Value
+	}
+	total := 0.0
+	for _, step := range item.StepCounts {
+		elapsed, valid := trainingElapsed(data.Start, step.Date)
+		if !valid || step.Units != "count" || step.Value == nil || *step.Value < 0 || *step.Value > 1e6 {
+			continue
+		}
+		data.StepCounts = append(data.StepCounts, trainingStepCount{Elapsed: elapsed, Steps: *step.Value, SampleCount: 1})
+		total += *step.Value
+	}
+	if len(data.StepCounts) > 0 {
+		recorded.TotalSteps = &total
+		slices.SortStableFunc(data.StepCounts, func(a, b trainingStepCount) int { return cmp.Compare(a.Elapsed, b.Elapsed) })
+	}
+	if recorded != (trainingRecordedMetrics{}) {
+		data.Recorded = &recorded
+	}
 }
 
 // The Health Auto Export distance series contains distance increments by clock
@@ -345,6 +451,10 @@ func (data *trainingOriginal) gpsDistance() bool {
 
 func tcxTraining(item tcxWorkout, source string, start time.Time) trainingOriginal {
 	data := trainingOriginal{Source: source, Start: start}
+	// The Zepp Life converter stores the recorded step rate in RunCadence.
+	// Other TCX producers may encode stride cadence instead.
+	provider, _ := item.provider()
+	zeppCadence := provider == "zepp"
 	var sum, duration, totalDuration, maximum, priorDistance, floor float64
 	hasDeviceDistance := false
 	for _, lap := range item.Laps {
@@ -369,6 +479,9 @@ func tcxTraining(item tcxWorkout, source string, start time.Time) trainingOrigin
 					continue
 				}
 				pos := trainingPosition{Elapsed: elapsed}
+				if zeppCadence {
+					pos.Cadence = trainingTCXMetric(tp.RunCadence)
+				}
 				pos.setGPS(coordinate{Longitude: tp.Position.Longitude, Latitude: tp.Position.Latitude})
 				if altitude, err := strconv.ParseFloat(strings.TrimSpace(tp.Altitude), 64); err == nil && !math.IsInf(altitude, 0) && !math.IsNaN(altitude) {
 					pos.Altitude = &altitude
@@ -385,7 +498,7 @@ func tcxTraining(item tcxWorkout, source string, start time.Time) trainingOrigin
 						hasDeviceDistance = hasDeviceDistance || next > 0
 					}
 				}
-				if pos.Distance != nil || pos.Altitude != nil || pos.Latitude != nil {
+				if pos.Distance != nil || pos.Altitude != nil || pos.Latitude != nil || pos.Cadence != nil {
 					data.Positions = append(data.Positions, pos)
 				}
 				if hr := trainingTCXMetric(tp.HeartRate); hr != nil {
@@ -424,10 +537,10 @@ func (data trainingOriginal) series(in trainingRange) trainingSeries {
 	series := trainingSeries{Source: data.Source, Started: data.Start, DistanceSource: data.DistanceSource}
 	positions := selectTrainingSamples(data.Positions, in, func(p trainingPosition) (float64, *float64) {
 		return p.Elapsed, p.Distance
-	})
-	hr := data.HeartRate
+	}, nil)
+	hr, steps := data.HeartRate, data.StepCounts
 	if in.Axis == "distance_m" {
-		hr = slices.Clone(data.HeartRate)
+		hr, steps = slices.Clone(hr), slices.Clone(steps)
 		positionsWithDistance := make([]trainingPosition, 0, len(data.Positions))
 		for _, p := range data.Positions {
 			if p.Distance != nil {
@@ -437,10 +550,20 @@ func (data trainingOriginal) series(in trainingRange) trainingSeries {
 		for i := range hr {
 			hr[i].Distance = distanceAtTime(positionsWithDistance, hr[i].Elapsed)
 		}
+		for i := range steps {
+			steps[i].Distance = distanceAtTime(positionsWithDistance, steps[i].Elapsed)
+		}
 	}
 	heart := selectTrainingSamples(hr, in, func(h trainingHeartRate) (float64, *float64) {
 		return h.Elapsed, h.Distance
+	}, nil)
+	counts := selectTrainingSamples(steps, in, func(s trainingStepCount) (float64, *float64) {
+		return s.Elapsed, s.Distance
+	}, func(bucket *trainingStepCount, sample trainingStepCount) {
+		bucket.Steps += sample.Steps
+		bucket.SampleCount += sample.SampleCount
 	})
+	series.StepCounts = samplePage(counts, in.Offset)
 	series.Positions = append([]trainingPosition{}, samplePage(positions, in.Offset)...)
 	series.HeartRate = append([]trainingHeartRate{}, samplePage(heart, in.Offset)...)
 	if !in.IncludeGPS {
@@ -455,7 +578,7 @@ func (data trainingOriginal) series(in trainingRange) trainingSeries {
 			series.CoordinateSystem = "wgs84"
 		}
 	}
-	if next := in.Offset + trainingPageSize; next < max(len(positions), len(heart)) {
+	if next := in.Offset + trainingPageSize; next < max(len(positions), len(heart), len(counts)) {
 		series.NextOffset = &next
 	}
 	return series
@@ -465,7 +588,7 @@ func samplePage[T any](items []T, offset int) []T {
 	return items[min(offset, len(items)):min(offset+trainingPageSize, len(items))]
 }
 
-func selectTrainingSamples[T any](items []T, in trainingRange, coordinates func(T) (float64, *float64)) []T {
+func selectTrainingSamples[T any](items []T, in trainingRange, coordinates func(T) (float64, *float64), merge func(*T, T)) []T {
 	result := make([]T, 0, min(len(items), trainingPageSize))
 	lastBucket := -1.0
 	for _, item := range items {
@@ -482,6 +605,9 @@ func selectTrainingSamples[T any](items []T, in trainingRange, coordinates func(
 		if in.Step > 0 {
 			bucket := math.Floor((value - in.From) / in.Step)
 			if bucket == lastBucket {
+				if merge != nil {
+					merge(&result[len(result)-1], item)
+				}
 				continue
 			}
 			lastBucket = bucket

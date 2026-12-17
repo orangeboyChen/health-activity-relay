@@ -36,11 +36,12 @@ type importFile struct {
 }
 
 type tcxTrackpoint struct {
-	Time      string `xml:"Time"`
-	Distance  string `xml:"DistanceMeters"`
-	Altitude  string `xml:"AltitudeMeters"`
-	HeartRate string `xml:"HeartRateBpm>Value"`
-	Position  struct {
+	Time       string `xml:"Time"`
+	Distance   string `xml:"DistanceMeters"`
+	Altitude   string `xml:"AltitudeMeters"`
+	HeartRate  string `xml:"HeartRateBpm>Value"`
+	RunCadence string `xml:"Extensions>TPX>RunCadence"`
+	Position   struct {
 		Latitude  *float64 `xml:"LatitudeDegrees"`
 		Longitude *float64 `xml:"LongitudeDegrees"`
 	} `xml:"Position"`

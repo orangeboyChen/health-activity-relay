@@ -60,12 +60,13 @@ type trainingOriginal struct {
 }
 
 type trainingSeries struct {
-	Source         string              `json:"source"`
-	Started        time.Time           `json:"started_at"`
-	DistanceSource string              `json:"distance_source,omitempty"`
-	Positions      []trainingPosition  `json:"positions"`
-	HeartRate      []trainingHeartRate `json:"heart_rate"`
-	NextOffset     *int                `json:"next_offset,omitempty"`
+	Source           string              `json:"source"`
+	Started          time.Time           `json:"started_at"`
+	DistanceSource   string              `json:"distance_source,omitempty"`
+	CoordinateSystem string              `json:"coordinate_system,omitempty" jsonschema:"Horizontal coordinate reference for GPS positions: wgs84 or unknown"`
+	Positions        []trainingPosition  `json:"positions"`
+	HeartRate        []trainingHeartRate `json:"heart_rate"`
+	NextOffset       *int                `json:"next_offset,omitempty"`
 }
 
 func trainingPositive(value float64) *float64 {
@@ -445,6 +446,13 @@ func (data trainingOriginal) series(in trainingRange) trainingSeries {
 	if !in.IncludeGPS {
 		for i := range series.Positions {
 			series.Positions[i].Latitude, series.Positions[i].Longitude, series.Positions[i].HorizontalAccuracy = nil, nil, nil
+		}
+	} else if slices.ContainsFunc(series.Positions, func(p trainingPosition) bool { return p.Latitude != nil }) {
+		series.CoordinateSystem = "unknown"
+		if data.Source == "health" {
+			// Health Auto Export reads HealthKit routes, whose CLLocation
+			// coordinates use the WGS 84 reference frame.
+			series.CoordinateSystem = "wgs84"
 		}
 	}
 	if next := in.Offset + trainingPageSize; next < max(len(positions), len(heart)) {

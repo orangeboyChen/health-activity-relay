@@ -94,7 +94,7 @@ bearer_token_env_var = "MCP_READ_TOKEN"
 | --- | --- |
 | `search_activities` | Filter by `kinds`, `source`, `date_from`, `date_to`, and optional min/max distance or duration. Pass `next_cursor` as `cursor` to continue with the same filters. Hidden and below-publication-threshold activities are included. |
 | `get_activity` | Pass an `activity_id` to read the summary and available recorded timing, heart-rate summary, laps or splits, and explicit pause events. |
-| `get_activity_series` | Pass an `activity_id` to read separately timestamped `positions` and `heart_rate`. Optionally set `axis` (`elapsed_s` or `distance_m`), `from` (inclusive), `to` (exclusive), and `step` in axis units. A positive step selects the first recorded sample in each occupied bucket. Use `include_gps: true` to return coordinates and horizontal accuracy. Pass `next_offset` as `offset` with otherwise identical arguments to read up to 250 more samples per stream. |
+| `get_activity_series` | Pass an `activity_id` to read separately timestamped `positions` and `heart_rate`. Optionally set `axis` (`elapsed_s` or `distance_m`), `from` (inclusive), `to` (exclusive), and `step` in axis units. A positive step selects the first recorded sample in each occupied bucket. Use `include_gps: true` to return coordinates, horizontal accuracy, and their reference system. Pass `next_offset` as `offset` with otherwise identical arguments to read up to 250 more samples per stream. |
 
 Search dates use `YYYY-MM-DD` in Asia/Shanghai with an inclusive start and an
 exclusive end. Distances, elevations and accuracies are in meters, time values
@@ -103,7 +103,14 @@ and preserve their own sample times. No heart rate is fabricated between
 measurements. In distance mode a heart-rate sample needs a known distance at
 its time or two nearby distance samples to locate it. `distance_source`
 identifies device measurements or a GPS estimate. Unavailable sample fields
-are null or omitted.
+are null or omitted. When coordinates are returned, `coordinate_system` is
+`wgs84` for Health Auto Export routes and `unknown` for TCX routes. The relay
+keeps the original coordinates.
+
+For hill analysis, request a `distance_m` range and compare the altitude profile
+with the heart-rate samples at their matching distances. Heart-rate values
+retain their measured timestamps. The relay only estimates which distance
+corresponds to a measurement when nearby distance points are available.
 
 The tools read existing Health Auto Export JSON and TCX originals on demand,
 so archived workouts can be queried without a reimport. When there are multiple

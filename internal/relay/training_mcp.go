@@ -53,7 +53,7 @@ func mountTrainingMCP(mux *http.ServeMux, token string, store trainingRepository
 		item, err := loadTrainingActivity(ctx, store, input)
 		return nil, &item, trainingToolError(logger, err)
 	})
-	mcp.AddTool(server, tool("get_activity_series", "Read separately timestamped heart rate and route/altitude samples. Use elapsed time to align the streams. GPS coordinates are optional."), func(ctx context.Context, _ *mcp.CallToolRequest, input trainingRange) (*mcp.CallToolResult, *trainingSeries, error) {
+	mcp.AddTool(server, tool("get_activity_series", "Read separately timestamped heart rate and route/altitude samples. Use elapsed time or request distance_m to align altitude and heart rate along the route. GPS coordinates and their reference system are optional."), func(ctx context.Context, _ *mcp.CallToolRequest, input trainingRange) (*mcp.CallToolResult, *trainingSeries, error) {
 		if err := input.validate(); err != nil {
 			return nil, nil, err
 		}

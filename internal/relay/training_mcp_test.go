@@ -153,12 +153,12 @@ func TestTrainingMCPToolsAndAuthorization(t *testing.T) {
 		t.Fatalf("detail: %+v", detail)
 	}
 	series := callTraining[trainingSeries](t, session, "get_activity_series", trainingRange{trainingID: trainingID{ActivityID: "private-short-run"}})
-	if len(series.Positions) != 2 || series.Positions[0].Latitude != nil || len(series.HeartRate) != 2 ||
+	if len(series.Positions) != 2 || series.Positions[0].Latitude != nil || series.CoordinateSystem != "" || len(series.HeartRate) != 2 ||
 		series.HeartRate[0].Elapsed != 2 || series.HeartRate[1].Elapsed != 7 || series.Positions[1].Elapsed != 5 || *series.Positions[0].Altitude != -2 {
 		t.Fatalf("series: %+v", series)
 	}
 	series = callTraining[trainingSeries](t, session, "get_activity_series", trainingRange{trainingID: trainingID{ActivityID: "private-short-run"}, IncludeGPS: true, Axis: "distance_m"})
-	if len(series.Positions) != 2 || series.Positions[0].Latitude == nil || len(series.HeartRate) != 1 || series.HeartRate[0].Distance == nil {
+	if len(series.Positions) != 2 || series.Positions[0].Latitude == nil || series.CoordinateSystem != "wgs84" || len(series.HeartRate) != 1 || series.HeartRate[0].Distance == nil {
 		t.Fatalf("distance-indexed series: %+v", series)
 	}
 	result, err := session.CallTool(t.Context(), &mcp.CallToolParams{Name: "search_activities", Arguments: trainingSearch{From: "invalid"}})
@@ -377,5 +377,38 @@ func TestTrainingMCPSanitizesStorageErrors(t *testing.T) {
 	_, err = parseHealthTraining([]byte(healthTrainingFixture), "unlinked")
 	if err == nil {
 		t.Fatal("unlinked workout accepted")
+	}
+}
+
+func TestTrainingSeriesCoordinatesAndHillAlignment(t *testing.T) {
+	distanceZero := 0.0
+	data := trainingOriginal{
+		Source: "tcx",
+		Positions: []trainingPosition{
+			{Elapsed: 0, Distance: &distanceZero, Altitude: trainingPositive(100), Latitude: trainingPositive(1), Longitude: trainingPositive(2)},
+			{Elapsed: 5, Distance: trainingPositive(50), Altitude: trainingPositive(104)},
+			{Elapsed: 10, Distance: trainingPositive(100), Altitude: trainingPositive(108)},
+			{Elapsed: 30, Distance: trainingPositive(200), Altitude: trainingPositive(115)},
+		},
+		HeartRate: []trainingHeartRate{
+			{Elapsed: 2, Average: trainingPositive(130)},
+			{Elapsed: 8, Average: trainingPositive(155)},
+			{Elapsed: 18, Average: trainingPositive(165)},
+		},
+	}
+	options := trainingRange{Axis: "distance_m", IncludeGPS: true}
+	out := data.series(options)
+	if out.CoordinateSystem != "unknown" {
+		t.Fatalf("unverified TCX datum = %q", out.CoordinateSystem)
+	}
+	if len(out.HeartRate) != 2 || *out.HeartRate[0].Distance != 20 || *out.HeartRate[1].Distance != 80 ||
+		out.HeartRate[1].Elapsed != 8 || *out.HeartRate[1].Average != 155 ||
+		*out.Positions[2].Altitude-*out.Positions[0].Altitude != 8 {
+		t.Fatalf("hill series lost altitude or heart-rate alignment: %+v", out)
+	}
+	options.From = 50
+	out = data.series(options)
+	if out.CoordinateSystem != "" || len(out.HeartRate) != 1 {
+		t.Fatalf("distance window should omit datum when it has no coordinates: %+v", out)
 	}
 }

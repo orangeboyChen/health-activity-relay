@@ -35,8 +35,9 @@ type objectArchive interface {
 }
 
 type postgresStore struct {
-	db      *gorm.DB
-	archive objectArchive
+	db          *gorm.DB
+	archive     objectArchive
+	blogFeedKey []byte
 }
 
 func archiveName(file original) relayOriginalRow {
@@ -114,81 +115,86 @@ func (row relayActivityRow) feedStatus() feedStatus {
 
 func (s postgresStore) loadFeed(ctx context.Context) (feedSnapshot, error) {
 	var snapshot feedSnapshot
+	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var err error
+		snapshot, err = readFeed(tx)
+		return err
+	}, &sql.TxOptions{ReadOnly: true, Isolation: sql.LevelRepeatableRead})
+	return snapshot, err
+}
+
+func readFeed(tx *gorm.DB) (feedSnapshot, error) {
+	var snapshot feedSnapshot
 	var state relayStateRow
 	items := []json.RawMessage{}
-	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		if err := tx.Take(&state, relayStateID).Error; err != nil {
-			return err
-		}
-		var rows []relayActivityRow
-		if err := tx.Select("id", "kind", "distance", "minutes", "run_distance", "run_seconds", "hidden").
-			Where(clause.Eq{Column: "deleted", Value: false}).Clauses(activityOrder()).Find(&rows).Error; err != nil {
-			return err
-		}
-		ids := make([]string, 0, len(rows))
-		adjusted := make(map[string][2]float64)
-		for _, row := range rows {
-			if snapshot.counts.include(row.feedStatus()) {
-				ids = append(ids, row.ID)
-				distance, minutes := feedMetrics(row.Kind, row.Distance, row.Minutes, row.measurements())
-				if distance != row.Distance || minutes != row.Minutes {
-					adjusted[row.ID] = [2]float64{distance, minutes}
-				}
-			}
-		}
-		// Read GPS payloads only for the eligible rows. The same snapshot keeps
-		// the selected IDs, ordered output and update timestamp consistent.
-		for batch := range slices.Chunk(ids, 1000) {
-			var published []relayActivityRow
-			if err := tx.Select("id", "data", "kind_override", "race_name", "race_url").Where(map[string]any{"id": batch}).
-				Clauses(activityOrder()).Find(&published).Error; err != nil {
-				return err
-			}
-			var owners []relaySourceRow
-			if err := tx.Select("activity_id", "source").
-				Where(map[string]any{"activity_id": batch}).
-				Where(clause.Eq{Column: "source_id", Value: clause.Column{Name: "activity_id"}}).
-				Find(&owners).Error; err != nil {
-				return err
-			}
-			sources := make(map[string]string, len(owners))
-			for _, owner := range owners {
-				if sources[owner.ActivityID] == "" || owner.Source == "health" {
-					sources[owner.ActivityID] = owner.Source
-				}
-			}
-			for _, row := range published {
-				data := json.RawMessage(row.Data)
-				metrics, hasMetrics := adjusted[row.ID]
-				source := sources[row.ID]
-				if hasMetrics || row.KindOverride != "" || row.RaceName != "" || source != "" {
-					item, err := activityJSON(row)
-					if err != nil {
-						return err
-					}
-					if _, present := item["source"]; !present && source != "" {
-						item["source"], _ = json.Marshal(source)
-					}
-					if hasMetrics {
-						item["distanceKm"], _ = json.Marshal(metrics[0])
-						item["durationMinutes"], _ = json.Marshal(metrics[1])
-					}
-					if data, err = json.Marshal(item); err != nil {
-						return err
-					}
-				}
-				items = append(items, data)
-			}
-		}
-		return nil
-	}, &sql.TxOptions{ReadOnly: true, Isolation: sql.LevelRepeatableRead})
-	if err != nil {
+	if err := tx.Take(&state, relayStateID).Error; err != nil {
 		return feedSnapshot{}, err
 	}
-	snapshot.body, err = json.Marshal(struct {
+	var rows []relayActivityRow
+	if err := tx.Select("id", "kind", "distance", "minutes", "run_distance", "run_seconds", "hidden").
+		Where(clause.Eq{Column: "deleted", Value: false}).Clauses(activityOrder()).Find(&rows).Error; err != nil {
+		return feedSnapshot{}, err
+	}
+	ids := make([]string, 0, len(rows))
+	adjusted := make(map[string][2]float64)
+	for _, row := range rows {
+		if snapshot.counts.include(row.feedStatus()) {
+			ids = append(ids, row.ID)
+			distance, minutes := feedMetrics(row.Kind, row.Distance, row.Minutes, row.measurements())
+			if distance != row.Distance || minutes != row.Minutes {
+				adjusted[row.ID] = [2]float64{distance, minutes}
+			}
+		}
+	}
+	// Read GPS payloads only for the eligible rows. The same snapshot keeps
+	// the selected IDs, ordered output and update timestamp consistent.
+	for batch := range slices.Chunk(ids, 1000) {
+		var published []relayActivityRow
+		if err := tx.Select("id", "data", "kind_override", "race_name", "race_url").Where(map[string]any{"id": batch}).
+			Clauses(activityOrder()).Find(&published).Error; err != nil {
+			return feedSnapshot{}, err
+		}
+		var owners []relaySourceRow
+		if err := tx.Select("activity_id", "source").
+			Where(map[string]any{"activity_id": batch}).
+			Where(clause.Eq{Column: "source_id", Value: clause.Column{Name: "activity_id"}}).
+			Find(&owners).Error; err != nil {
+			return feedSnapshot{}, err
+		}
+		sources := make(map[string]string, len(owners))
+		for _, owner := range owners {
+			if sources[owner.ActivityID] == "" || owner.Source == "health" {
+				sources[owner.ActivityID] = owner.Source
+			}
+		}
+		for _, row := range published {
+			data := json.RawMessage(row.Data)
+			metrics, hasMetrics := adjusted[row.ID]
+			source := sources[row.ID]
+			if hasMetrics || row.KindOverride != "" || row.RaceName != "" || source != "" {
+				item, err := activityJSON(row)
+				if err != nil {
+					return feedSnapshot{}, err
+				}
+				if _, present := item["source"]; !present && source != "" {
+					item["source"], _ = json.Marshal(source)
+				}
+				if hasMetrics {
+					item["distanceKm"], _ = json.Marshal(metrics[0])
+					item["durationMinutes"], _ = json.Marshal(metrics[1])
+				}
+				if data, err = json.Marshal(item); err != nil {
+					return feedSnapshot{}, err
+				}
+			}
+			items = append(items, data)
+		}
+	}
+	body, err := json.Marshal(struct {
 		UpdatedAt  *time.Time        `json:"updatedAt"`
 		Activities []json.RawMessage `json:"activities"`
 	}{state.UpdatedAt, items})
+	snapshot.body = body
 	return snapshot, err
 }
 
@@ -196,6 +202,15 @@ func (s postgresStore) importFiles(ctx context.Context, source string, files []i
 	// Imports and archive cleanup hold the same state lock. Reimporting the
 	// same bytes can safely reclaim the key before the cleanup worker runs.
 	return s.write(ctx, func(tx *gorm.DB) (bool, error) {
+		var before []byte
+		if source == "health" && len(s.blogFeedKey) != 0 {
+			var err error
+			before, err = s.readBlogFeed(tx)
+			if err != nil {
+				return false, err
+			}
+		}
+
 		changed := false
 		candidates := make(map[string]struct{}, len(files))
 		for _, file := range files {
@@ -226,12 +241,33 @@ func (s postgresStore) importFiles(ctx context.Context, source string, files []i
 				changed = changed || updated
 			}
 		}
-		if len(candidates) == 0 {
-			return changed, nil
+		if len(candidates) != 0 {
+			ids := slices.Collect(maps.Keys(candidates))
+			if err := queueOriginalCleanup(tx, unreferencedOriginals(tx).Where(map[string]any{"id": ids})); err != nil {
+				return false, err
+			}
 		}
-		ids := slices.Collect(maps.Keys(candidates))
-		return changed, queueOriginalCleanup(tx, unreferencedOriginals(tx).Where(map[string]any{"id": ids}))
+		if before != nil {
+			after, err := s.readBlogFeed(tx)
+			if err != nil {
+				return false, err
+			}
+			if !bytes.Equal(before, after) {
+				if err := queueBlogDeployment(tx); err != nil {
+					return false, err
+				}
+			}
+		}
+		return changed, nil
 	})
+}
+
+func (s postgresStore) readBlogFeed(tx *gorm.DB) ([]byte, error) {
+	snapshot, err := readFeed(tx)
+	if err != nil {
+		return nil, err
+	}
+	return blogFeedJSON(snapshot.body, s.blogFeedKey)
 }
 
 func originalWasRetired(tx *gorm.DB, id string) (bool, error) {

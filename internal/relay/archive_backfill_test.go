@@ -30,7 +30,7 @@ func testArchiveBackfill(t *testing.T) (managedImports, ManagementConfig, http.H
 		t.Fatal(err)
 	}
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	return managedImports{postgresStore{db, archive}, archive, logger, make(chan struct{}, 1)}, c, feed
+	return managedImports{postgresStore{db: db, archive: archive}, archive, logger, make(chan struct{}, 1)}, c, feed
 }
 
 func seedArchivedTCX(t *testing.T, store postgresStore, file original) string {

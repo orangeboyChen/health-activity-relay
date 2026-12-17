@@ -313,7 +313,7 @@ func TestManagedTrainingQueries(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	store := postgresStore{db, archive}
+	store := postgresStore{db: db, archive: archive}
 	if err := store.ingestBody(t.Context(), []byte(healthTrainingFixture)); err != nil {
 		t.Fatal(err)
 	}

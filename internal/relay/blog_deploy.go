@@ -120,17 +120,24 @@ func (b *blogDeployment) activeRun(ctx context.Context) (int64, error) {
 var errBlogDispatchUnconfirmed = errors.New("A deployment request is awaiting confirmation from GitHub. Try again shortly.")
 
 func (b *blogDeployment) run(ctx context.Context, deploy bool) (int64, error) {
+	id, _, err := b.findOrDispatch(ctx, deploy)
+	return id, err
+}
+
+// findOrDispatch reports whether this call created a run. A run already in
+// progress may have fetched the feed before a newly imported activity committed.
+func (b *blogDeployment) findOrDispatch(ctx context.Context, deploy bool) (int64, bool, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if err := ctx.Err(); err != nil {
-		return 0, err
+		return 0, false, err
 	}
 	id, err := b.activeRun(ctx)
 	if err != nil || id != 0 || !deploy {
-		return id, err
+		return id, false, err
 	}
 	if time.Now().Before(b.uncertainBy) {
-		return 0, errBlogDispatchUnconfirmed
+		return 0, false, errBlogDispatchUnconfirmed
 	}
 
 	var dispatch struct {
@@ -141,14 +148,14 @@ func (b *blogDeployment) run(ctx context.Context, deploy bool) (int64, error) {
 	if err == nil && dispatch.ID > 0 {
 		b.runID = dispatch.ID
 		b.visibleBy = time.Now().Add(githubRunVisibility)
-		return b.runID, nil
+		return b.runID, true, nil
 	}
 	if status == 0 || status >= 500 || (status >= 200 && status < 300) {
 		// GitHub may have accepted the deployment before the response failed.
 		b.uncertainBy = time.Now().Add(githubRunVisibility)
-		return 0, errBlogDispatchUnconfirmed
+		return 0, false, errBlogDispatchUnconfirmed
 	}
-	return 0, err
+	return 0, false, err
 }
 
 func (a *adminService) blogDeploy(w http.ResponseWriter, r *http.Request) {

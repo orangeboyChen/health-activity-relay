@@ -178,6 +178,13 @@ func TestTrainingTCXAndPaging(t *testing.T) {
 		len(data.HeartRate) != 1 || *data.HeartRate[0].Average != 145 || data.AvgHeartRate != nil {
 		t.Fatalf("TCX training: %+v (%v)", data, err)
 	}
+	full := strings.Replace(tcxTrainingFixture,
+		`<TotalTimeSeconds>100</TotalTimeSeconds><DistanceMeters>400</DistanceMeters>`,
+		`<TotalTimeSeconds>200</TotalTimeSeconds><DistanceMeters>400</DistanceMeters><AverageHeartRateBpm><Value>151</Value></AverageHeartRateBpm>`, 1)
+	complete, err := parseTrainingOriginal([]byte(full), "tcx", relaySourceRow{Source: "tcx", SourceID: parsed.Workouts[0].Key})
+	if err != nil || complete.AvgHeartRate == nil || *complete.AvgHeartRate != 147 {
+		t.Fatalf("two fully covered laps must produce a duration-weighted average of 147 bpm: %+v (%v)", complete, err)
+	}
 	points := make([]trainingPosition, trainingPageSize+2)
 	for i := range points {
 		points[i].Elapsed = float64(i)

@@ -347,6 +347,7 @@ func tcxTraining(item tcxWorkout, source string, start time.Time) trainingOrigin
 	var sum, duration, totalDuration, maximum, priorDistance, floor float64
 	hasDeviceDistance := false
 	for _, lap := range item.Laps {
+		totalDuration += lap.Seconds
 		data.Splits = append(data.Splits, trainingSplit{
 			Distance: trainingPositive(lap.Distance), ReportedSeconds: trainingPositive(lap.Seconds),
 			AvgHeartRate: trainingTCXMetric(lap.AverageHeartRate), MaxHeartRate: trainingTCXMetric(lap.MaximumHeartRate),

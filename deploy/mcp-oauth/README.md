@@ -17,9 +17,9 @@ to the Relay. The existing Codex endpoint can continue to use its current token.
    incoming `/mcp` path. Set `MCP_READ_TOKEN` to the value already used by Relay.
    Supply the Dex secret and the Relay token through your deployment's secrets.
 3. Run `docker compose up -d --build` from this directory. For Kubernetes, use
-   `ghcr.io/orangeboychen/health-activity-relay-mcp-oauth:<release-version>` with the
-   same command and environment. The image tag omits the leading `v` from the
-   Relay release. Keep one replica and persist `/data`, where the
+   `ghcr.io/orangeboychen/health-activity-relay:mcp-oauth-<release-version>` with
+   the same command and environment. The release version in the image tag omits
+   the leading `v`. Keep one replica and persist `/data`, where the
    proxy stores its signing keys and OAuth state. Renew the state and keys if
    you change the allowed owner and need to revoke the previous owner's grants.
 4. Route a dedicated HTTPS hostname to port 8081. The Compose port binds to

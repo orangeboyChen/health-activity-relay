@@ -65,7 +65,7 @@ jobs:
       - name: Build and push the OAuth proxy image by digest
         if: inputs.publish
         run: |
-          image="ghcr.io/$(printf '%s' "$GITHUB_REPOSITORY" | LC_ALL=C tr '[:upper:]' '[:lower:]')-mcp-oauth"
+          image="ghcr.io/$(printf '%s' "$GITHUB_REPOSITORY" | LC_ALL=C tr '[:upper:]' '[:lower:]')"
           docker buildx build --platform "linux/$ARCH" --provenance=false \
             --output "type=image,name=$image,push-by-digest=true,name-canonical=true,push=true" \
             --metadata-file oauth-image-metadata.json deploy/mcp-oauth

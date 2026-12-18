@@ -61,8 +61,18 @@ jobs:
     with:
       publish: true
 
+  mcp-oauth:
+    needs: checks
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/native-image.yml
+    with:
+      component: mcp-oauth
+      publish: true
+
   publish:
-    needs: [validate, image]
+    needs: [validate, image, mcp-oauth]
     runs-on: ubuntu-24.04
     permissions:
       actions: read
@@ -91,14 +101,21 @@ jobs:
           merge-multiple: true
           path: digests
 
-      - name: Publish and verify the multi-architecture GHCR tag
+      - name: Publish and verify the multi-architecture GHCR tags
         run: |
-          image="ghcr.io/$(printf '%s' "$GITHUB_REPOSITORY" | LC_ALL=C tr '[:upper:]' '[:lower:]')"
+          base_image="ghcr.io/$(printf '%s' "$GITHUB_REPOSITORY" | LC_ALL=C tr '[:upper:]' '[:lower:]')"
           printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
-          docker buildx imagetools create --tag "$image:$IMAGE_TAG" \
-            "$image@$(cat digests/digest-amd64)" "$image@$(cat digests/digest-arm64)"
-          docker buildx imagetools inspect "$image:$IMAGE_TAG" --raw |
-            jq -e '[.manifests[].platform | "\(.os)/\(.architecture)"] | sort == ["linux/amd64", "linux/arm64"]'
+          for component in relay mcp-oauth; do
+            image="$base_image"
+            if [[ "$component" == "mcp-oauth" ]]; then
+              image="$image-mcp-oauth"
+            fi
+            docker buildx imagetools create --tag "$image:$IMAGE_TAG" \
+              "$image@$(cat "digests/digest-$component-amd64")" \
+              "$image@$(cat "digests/digest-$component-arm64")"
+            docker buildx imagetools inspect "$image:$IMAGE_TAG" --raw |
+              jq -e '[.manifests[].platform | "\(.os)/\(.architecture)"] | sort == ["linux/amd64", "linux/arm64"]'
+          done
 
       - name: Create the GitHub release
         run: |

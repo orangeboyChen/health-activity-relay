@@ -20,3 +20,9 @@ jobs:
   image:
     name: Native image smoke tests
     uses: ./.github/workflows/native-image.yml
+
+  mcp-oauth:
+    name: MCP OAuth proxy tests
+    uses: ./.github/workflows/native-image.yml
+    with:
+      component: mcp-oauth

@@ -124,6 +124,8 @@ linked exports the owning source is preferred. Pass `source` to choose a linked
 alternative. A workout can still be found by search if its archive is unavailable.
 The client can use these measurements to compute training metrics.
 
+For ChatGPT, deploy the optional [Dex-backed MCP OAuth proxy](mcp-oauth/README.md).
+
 ## Configure Health Auto Export
 
 1. Create a **REST API** automation with the URL `https://your-relay.example/ingest`.

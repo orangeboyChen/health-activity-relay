@@ -1,6 +1,7 @@
 .git
 .github
 data
+mcp-oauth
 testdata
 coverage.out
 _web/node_modules

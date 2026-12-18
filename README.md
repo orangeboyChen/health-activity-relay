@@ -124,7 +124,7 @@ linked exports the owning source is preferred. Pass `source` to choose a linked
 alternative. A workout can still be found by search if its archive is unavailable.
 The client can use these measurements to compute training metrics.
 
-For ChatGPT, deploy the optional [Dex-backed MCP OAuth proxy](mcp-oauth/README.md).
+For ChatGPT, deploy the optional [Dex-backed MCP OAuth proxy](deploy/mcp-oauth/README.md).
 
 ## Configure Health Auto Export
 

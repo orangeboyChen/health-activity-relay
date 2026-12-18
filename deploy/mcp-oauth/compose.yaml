@@ -1,0 +1,27 @@
+services:
+  mcp-oauth:
+    image: ghcr.io/sigbit/mcp-auth-proxy:v2.11.3@sha256:610c136ad70cfb7f55b1096b5354daa482d228e579f4edd088b856ef7ddf96ab
+    command: ["${RELAY_ORIGIN:?Set the private origin of the Relay service}"]
+    environment:
+      EXTERNAL_URL: "${MCP_OAUTH_PUBLIC_URL:?Set the proxy HTTPS origin}"
+      NO_AUTO_TLS: "true"
+      LISTEN: ":8081"
+      DATA_PATH: /data
+      OIDC_CONFIGURATION_URL: "${DEX_ISSUER:?Set the Dex issuer without a trailing slash}/.well-known/openid-configuration"
+      OIDC_CLIENT_ID: "${DEX_CLIENT_ID:?Set the confidential Dex client ID}"
+      OIDC_CLIENT_SECRET: "${DEX_CLIENT_SECRET:?Set the confidential Dex client secret}"
+      OIDC_USER_ID_FIELD: /sub
+      OIDC_ALLOWED_USERS: "${DEX_ALLOWED_SUB:?Set the authorized Dex subject}"
+      OIDC_PROVIDER_NAME: Dex
+      OIDC_SCOPES: openid
+      PROXY_BEARER_TOKEN: "${MCP_READ_TOKEN:?Set the Relay MCP read token}"
+      PROXY_FORWARD_AUTHORIZATION: "false"
+      HTTP_STREAMING_ONLY: "true"
+    ports:
+      - "127.0.0.1:${MCP_OAUTH_LOCAL_PORT:-8081}:8081"
+    volumes:
+      - oauth-data:/data
+    restart: unless-stopped
+
+volumes:
+  oauth-data:

@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"github.com/orangeboyChen/health-activity-relay/internal/trainingmcp"
 )
 
 const testMCPToken = "training-test-token"
@@ -61,12 +62,21 @@ type mockTrainingRepository struct {
 	err  error
 }
 
-func (m mockTrainingRepository) searchTraining(context.Context, trainingSearch) (trainingPage, error) {
-	return trainingPage{Activities: []trainingActivity{{ID: "private-short-run"}}}, m.err
+func (m mockTrainingRepository) SearchActivities(context.Context, trainingmcp.SearchInput) (trainingmcp.Page, error) {
+	return trainingmcp.Page{Activities: []trainingmcp.Activity{{ID: "private-short-run"}}}, m.err
 }
 
-func (m mockTrainingRepository) loadTraining(context.Context, string, string) (trainingActivity, trainingOriginal, error) {
-	return trainingActivity{ID: "private-short-run"}, m.data, m.err
+func (m mockTrainingRepository) GetActivity(context.Context, trainingmcp.ActivityInput) (trainingmcp.Activity, error) {
+	return trainingmcp.Activity{
+		ID: "private-short-run", ElapsedSeconds: m.data.ElapsedSeconds,
+		AvgHeartRate: m.data.AvgHeartRate, MaxHeartRate: m.data.MaxHeartRate,
+		Splits: m.data.Splits, Segments: m.data.Segments, Recorded: m.data.Recorded,
+		PauseEvents: m.data.PauseEvents, ExportSource: m.data.Source,
+	}, m.err
+}
+
+func (m mockTrainingRepository) GetActivitySeries(_ context.Context, input trainingmcp.SeriesInput) (trainingmcp.Series, error) {
+	return m.data.series(input), m.err
 }
 
 type trainingTestTransport struct {
@@ -157,24 +167,24 @@ func TestTrainingMCPToolsAndAuthorization(t *testing.T) {
 			t.Fatalf("invalid tool definition: %#v", tool)
 		}
 	}
-	found := callTraining[trainingPage](t, session, "search_activities", trainingSearch{})
+	found := callTraining[trainingmcp.Page](t, session, "search_activities", trainingmcp.SearchInput{})
 	if len(found.Activities) != 1 || found.Activities[0].ID != "private-short-run" {
 		t.Fatalf("search: %+v", found)
 	}
-	detail := callTraining[trainingActivity](t, session, "get_activity", trainingID{ActivityID: "private-short-run"})
+	detail := callTraining[trainingmcp.Activity](t, session, "get_activity", trainingmcp.ActivityInput{ActivityID: "private-short-run"})
 	if detail.AvgHeartRate == nil || *detail.AvgHeartRate != 140 || detail.ElapsedSeconds == nil || *detail.ElapsedSeconds != 420 || len(detail.Splits) != 1 || len(detail.PauseEvents) != 2 || detail.PauseEvents[0].Elapsed != 60 {
 		t.Fatalf("detail: %+v", detail)
 	}
-	series := callTraining[trainingSeries](t, session, "get_activity_series", trainingRange{trainingID: trainingID{ActivityID: "private-short-run"}})
+	series := callTraining[trainingmcp.Series](t, session, "get_activity_series", trainingmcp.SeriesInput{ActivityInput: trainingmcp.ActivityInput{ActivityID: "private-short-run"}})
 	if len(series.Positions) != 2 || series.Positions[0].Latitude != nil || series.CoordinateSystem != "" || len(series.HeartRate) != 2 ||
 		series.HeartRate[0].Elapsed != 2 || series.HeartRate[1].Elapsed != 7 || series.Positions[1].Elapsed != 5 || *series.Positions[0].Altitude != -2 {
 		t.Fatalf("series: %+v", series)
 	}
-	series = callTraining[trainingSeries](t, session, "get_activity_series", trainingRange{trainingID: trainingID{ActivityID: "private-short-run"}, IncludeGPS: true, Axis: "distance_m"})
+	series = callTraining[trainingmcp.Series](t, session, "get_activity_series", trainingmcp.SeriesInput{ActivityInput: trainingmcp.ActivityInput{ActivityID: "private-short-run"}, IncludeGPS: true, Axis: "distance_m"})
 	if len(series.Positions) != 2 || series.Positions[0].Latitude == nil || series.CoordinateSystem != "wgs84" || len(series.HeartRate) != 1 || series.HeartRate[0].Distance == nil {
 		t.Fatalf("distance-indexed series: %+v", series)
 	}
-	result, err := session.CallTool(t.Context(), &mcp.CallToolParams{Name: "search_activities", Arguments: trainingSearch{From: "invalid"}})
+	result, err := session.CallTool(t.Context(), &mcp.CallToolParams{Name: "search_activities", Arguments: trainingmcp.SearchInput{From: "invalid"}})
 	if err != nil || !result.IsError {
 		t.Fatalf("invalid search: %v (%v)", result, err)
 	}
@@ -188,8 +198,8 @@ func TestTrainingMCPRecordedMetricsAndStepBuckets(t *testing.T) {
 	mux := http.NewServeMux()
 	mountTrainingMCP(mux, testMCPToken, mockTrainingRepository{data: data}, slog.Default())
 	session := trainingClient(t, mux)
-	id := trainingID{ActivityID: "private-short-run"}
-	detail := callTraining[trainingActivity](t, session, "get_activity", id)
+	id := trainingmcp.ActivityInput{ActivityID: "private-short-run"}
+	detail := callTraining[trainingmcp.Activity](t, session, "get_activity", id)
 	rec := detail.Recorded
 	if rec == nil || !equalMeasurement(rec.Cadence, 171) || !equalMeasurement(rec.TotalSteps, 9) ||
 		!equalMeasurement(rec.Speed, 3) || !equalMeasurement(rec.Effort, 6) || !equalMeasurement(rec.Energy, 120) {
@@ -203,23 +213,23 @@ func TestTrainingMCPRecordedMetricsAndStepBuckets(t *testing.T) {
 		!equalMeasurement(s.MinHeartRate, 130) || !equalMeasurement(s.Pace, 275) || !equalMeasurement(s.Speed, 3.5) || !equalMeasurement(s.Energy, 4.184) {
 		t.Fatalf("recorded segment: %+v", s)
 	}
-	raw := callTraining[trainingSeries](t, session, "get_activity_series", trainingRange{trainingID: id})
+	raw := callTraining[trainingmcp.Series](t, session, "get_activity_series", trainingmcp.SeriesInput{ActivityInput: id})
 	if len(raw.StepCounts) != 3 || raw.StepCounts[0].Elapsed != 0 || raw.StepCounts[1].Elapsed != 2 ||
 		raw.StepCounts[2].Elapsed != 4 || raw.Positions[0].Speed == nil || raw.Positions[1].Speed != nil ||
 		!equalMeasurement(raw.Positions[0].Speed, 3.2) {
 		t.Fatalf("raw series: %+v", raw)
 	}
-	window := callTraining[trainingSeries](t, session, "get_activity_series", trainingRange{trainingID: id, Step: 3})
+	window := callTraining[trainingmcp.Series](t, session, "get_activity_series", trainingmcp.SeriesInput{ActivityInput: id, Step: 3})
 	if len(window.StepCounts) != 2 || window.StepCounts[0].Steps != 6 || window.StepCounts[0].SampleCount != 2 ||
 		window.StepCounts[1].Steps != 3 || window.StepCounts[1].Elapsed != 4 {
 		t.Fatalf("step bucket lost recorded counts: %+v", window.StepCounts)
 	}
-	distance := callTraining[trainingSeries](t, session, "get_activity_series", trainingRange{trainingID: id, Axis: "distance_m", Step: 20})
+	distance := callTraining[trainingmcp.Series](t, session, "get_activity_series", trainingmcp.SeriesInput{ActivityInput: id, Axis: "distance_m", Step: 20})
 	if len(distance.StepCounts) != 1 || distance.StepCounts[0].Steps != 9 || !equalMeasurement(distance.StepCounts[0].Distance, 0) {
 		t.Fatalf("distance step bucket: %+v", distance.StepCounts)
 	}
 	other, err := parseHealthTraining([]byte(healthTrainingFixture), "other-workout")
-	if err != nil || other.Recorded != nil || len(other.series(trainingRange{}).StepCounts) != 0 {
+	if err != nil || other.Recorded != nil || len(other.series(trainingmcp.SeriesInput{}).StepCounts) != 0 {
 		t.Fatalf("absent metrics: %+v (%v)", other, err)
 	}
 }
@@ -246,7 +256,7 @@ func TestTrainingZeppCadenceUsesTaggedStepRate(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		samples := data.series(trainingRange{}).Positions
+		samples := data.series(trainingmcp.SeriesInput{}).Positions
 		if len(samples) != 3 || (testcase.expect && !equalMeasurement(samples[1].Cadence, 168)) ||
 			(!testcase.expect && samples[1].Cadence != nil) {
 			t.Fatalf("cadence sample: %+v", samples)
@@ -272,20 +282,20 @@ func TestTrainingTCXAndPaging(t *testing.T) {
 	if err != nil || complete.AvgHeartRate == nil || *complete.AvgHeartRate != 147 {
 		t.Fatalf("two fully covered laps must produce a duration-weighted average of 147 bpm: %+v (%v)", complete, err)
 	}
-	points := make([]trainingPosition, trainingPageSize+2)
+	points := make([]trainingmcp.Position, trainingmcp.SeriesPageSize+2)
 	for i := range points {
 		points[i].Elapsed = float64(i)
 	}
 	data.Positions = points
-	page := data.series(trainingRange{})
-	if len(page.Positions) != trainingPageSize || page.NextOffset == nil {
+	page := data.series(trainingmcp.SeriesInput{})
+	if len(page.Positions) != trainingmcp.SeriesPageSize || page.NextOffset == nil {
 		t.Fatalf("first page: %d %v", len(page.Positions), page.NextOffset)
 	}
-	next := data.series(trainingRange{Offset: *page.NextOffset})
-	if len(next.Positions) != 2 || next.NextOffset != nil || next.Positions[0].Elapsed != trainingPageSize {
+	next := data.series(trainingmcp.SeriesInput{Offset: *page.NextOffset})
+	if len(next.Positions) != 2 || next.NextOffset != nil || next.Positions[0].Elapsed != trainingmcp.SeriesPageSize {
 		t.Fatalf("second page: %+v", next)
 	}
-	window := data.series(trainingRange{From: 10, To: trainingPositive(17), Step: 3})
+	window := data.series(trainingmcp.SeriesInput{From: 10, To: trainingPositive(17), Step: 3})
 	if len(window.Positions) != 3 || window.Positions[2].Elapsed != 16 {
 		t.Fatal("exclusive end leaked samples")
 	}
@@ -322,21 +332,21 @@ func TestManagedTrainingQueries(t *testing.T) {
 	}
 	tcxID := seedArchivedTCX(t, store, original{Name: "training.tcx", Data: []byte(tcxTrainingFixture)})
 	session := trainingClient(t, handler)
-	input := trainingSearch{Kinds: []string{"run"}, Source: "health", From: "2025-04-02", To: "2025-04-04", MinDistance: 999, MinDuration: 300, Limit: 1}
-	page := callTraining[trainingPage](t, session, "search_activities", input)
+	input := trainingmcp.SearchInput{Kinds: []string{"run"}, Source: "health", From: "2025-04-02", To: "2025-04-04", MinDistance: 999, MinDuration: 300, Limit: 1}
+	page := callTraining[trainingmcp.Page](t, session, "search_activities", input)
 	if len(page.Activities) != 1 || page.Activities[0].ID != "private-short-run" || page.NextCursor == "" {
 		t.Fatalf("first page: %+v", page)
 	}
 	input.Cursor = page.NextCursor
-	next := callTraining[trainingPage](t, session, "search_activities", input)
+	next := callTraining[trainingmcp.Page](t, session, "search_activities", input)
 	if len(next.Activities) != 1 || next.Activities[0].ID != "other-workout" || next.NextCursor != "" {
 		t.Fatalf("next page: %+v", next)
 	}
-	detail := callTraining[trainingActivity](t, session, "get_activity", trainingID{ActivityID: "private-short-run"})
+	detail := callTraining[trainingmcp.Activity](t, session, "get_activity", trainingmcp.ActivityInput{ActivityID: "private-short-run"})
 	if detail.Source != "health" || detail.ExportSource != "health" || *detail.AvgHeartRate != 140 || *detail.Distance != 1200 || detail.Duration != 390 {
 		t.Fatalf("detail: %+v", detail)
 	}
-	series := callTraining[trainingSeries](t, session, "get_activity_series", trainingRange{trainingID: trainingID{ActivityID: tcxID}})
+	series := callTraining[trainingmcp.Series](t, session, "get_activity_series", trainingmcp.SeriesInput{ActivityInput: trainingmcp.ActivityInput{ActivityID: tcxID}})
 	if len(series.HeartRate) != 1 || series.Source != "tcx" {
 		t.Fatalf("TCX series: %+v", series)
 	}
@@ -350,17 +360,17 @@ func TestManagedTrainingQueries(t *testing.T) {
 		}
 	}
 	reader := trainingMCPStore{store, config.MaxBodyBytes, management.TCXLimit}
-	if _, _, err := reader.loadTraining(t.Context(), "private-short-run", "zepp"); !errors.Is(err, errTrainingSource) {
+	if _, _, err := reader.loadTraining(t.Context(), "private-short-run", "zepp"); !errors.Is(err, trainingmcp.ErrSourceNotFound) {
 		t.Fatalf("unlinked source: %v", err)
 	}
 	if err := db.Model(&relayActivityRow{}).Where("id = ?", "private-short-run").Update("deleted", true).Error; err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := reader.loadTraining(t.Context(), "private-short-run", ""); !errors.Is(err, errNotFound) {
+	if _, _, err := reader.loadTraining(t.Context(), "private-short-run", ""); !errors.Is(err, trainingmcp.ErrActivityNotFound) {
 		t.Fatalf("deleted activity: %v", err)
 	}
 	input.Cursor = ""
-	page = callTraining[trainingPage](t, session, "search_activities", input)
+	page = callTraining[trainingmcp.Page](t, session, "search_activities", input)
 	if len(page.Activities) != 1 || page.Activities[0].ID != "other-workout" {
 		t.Fatalf("deleted activity appeared: %+v", page)
 	}
@@ -383,13 +393,13 @@ func TestTrainingMCPConfigurationAndInputErrors(t *testing.T) {
 			t.Fatalf("expected distinct-token error: %v", err)
 		}
 	}
-	for _, input := range []trainingSearch{{Source: "unknown"}, {Limit: 101}, {From: "2025-04-03", To: "2025-04-02"}, {Cursor: "broken"}, {MinDistance: -1}} {
-		if !errors.Is(input.validate(), errTrainingArgument) {
+	for _, input := range []trainingmcp.SearchInput{{Source: "unknown"}, {Limit: 101}, {From: "2025-04-03", To: "2025-04-02"}, {Cursor: "broken"}, {MinDistance: -1}} {
+		if !errors.Is(input.Validate(), trainingmcp.ErrInvalidQuery) {
 			t.Fatalf("accepted search: %+v", input)
 		}
 	}
-	for _, input := range []trainingRange{{Axis: "degree"}, {Step: -1}, {Offset: -1}} {
-		if !errors.Is(input.validate(), errTrainingArgument) {
+	for _, input := range []trainingmcp.SeriesInput{{Axis: "degree"}, {Step: -1}, {Offset: -1}} {
+		if !errors.Is(input.Validate(), trainingmcp.ErrInvalidQuery) {
 			t.Fatalf("accepted range: %+v", input)
 		}
 	}
@@ -420,7 +430,7 @@ func TestTrainingDeviceDistanceWithSparseGPS(t *testing.T) {
 	if data.Positions[4].Latitude == nil || data.Positions[0].Latitude != nil {
 		t.Fatalf("distance-only sample incorrectly assigned coordinates: %+v", data.Positions)
 	}
-	series := data.series(trainingRange{Axis: "distance_m", From: 7})
+	series := data.series(trainingmcp.SeriesInput{Axis: "distance_m", From: 7})
 	if len(series.Positions) != 3 || len(series.HeartRate) != 1 || *series.HeartRate[0].Distance != 7 {
 		t.Fatalf("distance query: %+v", series)
 	}
@@ -439,7 +449,7 @@ func TestTrainingMCPSanitizesStorageErrors(t *testing.T) {
 	mountTrainingMCP(mux, testMCPToken, repo, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	session := trainingClient(t, mux)
 	for _, name := range []string{"get_activity_series", "get_activity"} {
-		for _, args := range []trainingID{{ActivityID: "one"}, {ActivityID: " "}} {
+		for _, args := range []trainingmcp.ActivityInput{{ActivityID: "one"}, {ActivityID: " "}} {
 			result, err := session.CallTool(t.Context(), &mcp.CallToolParams{Name: name, Arguments: args})
 			if err != nil || !result.IsError {
 				t.Fatalf("%s invalid result: %v (%v)", name, result, err)
@@ -471,19 +481,19 @@ func TestTrainingSeriesCoordinatesAndHillAlignment(t *testing.T) {
 	distanceZero := 0.0
 	data := trainingOriginal{
 		Source: "tcx",
-		Positions: []trainingPosition{
+		Positions: []trainingmcp.Position{
 			{Elapsed: 0, Distance: &distanceZero, Altitude: trainingPositive(100), Latitude: trainingPositive(1), Longitude: trainingPositive(2)},
 			{Elapsed: 5, Distance: trainingPositive(50), Altitude: trainingPositive(104)},
 			{Elapsed: 10, Distance: trainingPositive(100), Altitude: trainingPositive(108)},
 			{Elapsed: 30, Distance: trainingPositive(200), Altitude: trainingPositive(115)},
 		},
-		HeartRate: []trainingHeartRate{
+		HeartRate: []trainingmcp.HeartRate{
 			{Elapsed: 2, Average: trainingPositive(130)},
 			{Elapsed: 8, Average: trainingPositive(155)},
 			{Elapsed: 18, Average: trainingPositive(165)},
 		},
 	}
-	options := trainingRange{Axis: "distance_m", IncludeGPS: true}
+	options := trainingmcp.SeriesInput{Axis: "distance_m", IncludeGPS: true}
 	out := data.series(options)
 	if out.CoordinateSystem != "unknown" {
 		t.Fatalf("unverified TCX datum = %q", out.CoordinateSystem)

@@ -11,7 +11,7 @@ WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
 COPY main.go ./
-COPY internal/relay ./internal/relay
+COPY internal ./internal
 COPY --from=admin /src/internal/relay/admin/*.js ./internal/relay/admin/
 ENV CGO_ENABLED=0
 RUN go build -trimpath -ldflags="-s -w" -o /out/health-activity-relay . \

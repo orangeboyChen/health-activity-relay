@@ -75,6 +75,55 @@ Use **Hide** to remove an activity from the feed and **Show** in the Hidden filt
 
 PostgreSQL stores normalized activities, source links and passkey records. RustFS stores gzip-compressed originals under content-addressed keys. The relay removes a deleted activity’s original file once no other activity references it. For a shared JSON upload, the unchanged original stays downloadable from the remaining activities. Startup and reimports also remove superseded originals once they have no remaining references. Archive cleanup runs in the background and retries storage failures. Bucket versioning rules still apply. Back up PostgreSQL and the archive bucket together. The legacy filesystem mode remains available without `DATABASE_URL`.
 
+## Connect an MCP client for training analysis
+
+Set a separate `MCP_READ_TOKEN` in managed mode to enable Streamable HTTP at
+`/mcp`. Generate it with `openssl rand -hex 32` and store it as a secret. The relay
+requires this bearer token for every MCP request. Use HTTPS for remote clients.
+This credential can read unpublished workouts, so give it only to trusted clients.
+
+For Codex, put the same token in the environment of the Codex process and add:
+
+```toml
+[mcp_servers.health_activity]
+url = "https://your-relay.example/mcp"
+bearer_token_env_var = "MCP_READ_TOKEN"
+```
+
+| Tool | Inputs and result |
+| --- | --- |
+| `search_activities` | Filter by `kinds`, `source`, `date_from`, `date_to`, and optional min/max distance or duration. Pass `next_cursor` as `cursor` to continue with the same filters. Hidden and below-publication-threshold activities are included. |
+| `get_activity` | Pass an `activity_id` to read the summary and available recorded timing, heart rate, average cadence, total steps, active energy, Apple effort score, and detailed splits and segments. |
+| `get_activity_series` | Pass an `activity_id` to read separately timestamped `positions`, `heart_rate`, and `step_count` samples. Optionally set `axis` (`elapsed_s` or `distance_m`), `from` (inclusive), `to` (exclusive), and `step` in axis units. A positive step keeps the first position and heart-rate sample and sums step counts in each occupied bucket. Use `include_gps: true` to return coordinates, horizontal accuracy, and their reference system. Pass `next_offset` as `offset` with otherwise identical arguments to read up to 250 more samples per stream. |
+
+Search dates use `YYYY-MM-DD` in Asia/Shanghai with an inclusive start and an
+exclusive end. Distances, elevations and accuracies are in meters, time values
+are in seconds, speed is in meters per second, cadence is in steps per minute,
+active energy is in kilojoules, and heart rate is in bpm. The streams share a workout start
+and preserve their own sample times. No heart rate is fabricated between
+measurements. In distance mode a heart-rate sample needs a known distance at
+its time or two nearby distance samples to locate it. `distance_source`
+identifies device measurements or a GPS estimate. Unavailable sample fields
+are null or omitted. When coordinates are returned, `coordinate_system` is
+`wgs84` for Health Auto Export routes and `unknown` for TCX routes. The relay
+keeps the original coordinates. Step-count buckets include the number of recorded
+samples. Missing buckets are omitted. Recorded metrics are available when supplied
+by the linked export. Tagged Zepp Life TCX exports can provide recorded cadence
+in their trackpoints.
+
+For hill analysis, request a `distance_m` range and compare the altitude profile
+with the heart-rate samples at their matching distances. Heart-rate values
+retain their measured timestamps. The relay only estimates which distance
+corresponds to a measurement when nearby distance points are available. Use
+recorded speeds or split pace together with step counts to compare stride
+patterns and pacing between segments.
+
+The tools read existing Health Auto Export JSON and TCX originals on demand,
+so archived workouts can be queried without a reimport. When there are multiple
+linked exports the owning source is preferred. Pass `source` to choose a linked
+alternative. A workout can still be found by search if its archive is unavailable.
+The client can use these measurements to compute training metrics.
+
 ## Configure Health Auto Export
 
 1. Create a **REST API** automation with the URL `https://your-relay.example/ingest`.
@@ -92,6 +141,7 @@ The app's background execution depends on iOS. In managed mode with the GitHub s
 | --- | --- | --- |
 | `POST /ingest` | Ingest token | `202` after durably queuing a Workouts document |
 | `GET /activities.json` | Read token | Filtered export as `{ "updatedAt": ..., "activities": [...] }` |
+| `POST /mcp` | MCP read token | Read-only private training tools in managed mode |
 | `GET /healthz` | None | `204` when the server is ready |
 
 The blog feed publishes activity IDs, sport kinds, distances in kilometers, durations in minutes, and GPS points in `[longitude, latitude]` order. It includes optional metrics, place labels, and device names used by the blog, when supplied by the original export. An activity tagged in the admin page includes a `race` object with `name` and an optional `url`. The date is a calendar day in Asia/Shanghai, and the `dayOrder` ordinal starts at 1 for the earliest published activity each day. The feed omits start times, original activity IDs, and upload timestamps. Public IDs are derived with the private ingest key. Rotating that key changes the URLs of previously published activities.

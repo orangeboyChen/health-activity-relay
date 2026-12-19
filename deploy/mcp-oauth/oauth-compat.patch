@@ -1,0 +1,351 @@
+diff --git a/pkg/idp/cimd.go b/pkg/idp/cimd.go
+new file mode 100644
+index 0000000..d86a8ab
+--- /dev/null
++++ b/pkg/idp/cimd.go
+@@ -0,0 +1,118 @@
++package idp
++
++import (
++	"context"
++	"encoding/json"
++	"fmt"
++	"io"
++	"net/http"
++	"regexp"
++	"slices"
++	"strings"
++	"time"
++
++	"github.com/ory/fosite"
++	"github.com/sigbit/mcp-auth-proxy/v2/pkg/repository"
++)
++
++const (
++	chatGPTClientID        = "https://chatgpt.com/oauth/client.json"
++	chatGPTRedirect        = "https://chatgpt.com/connector_platform_oauth_redirect"
++	maxClientMetadataBytes = 32 << 10
++)
++
++var chatGPTScopedClient = regexp.MustCompile(`^https://chatgpt\.com/oauth/([A-Za-z0-9_-]{1,128})/client\.json$`)
++
++type cimdRepository struct {
++	repository.Repository
++	httpClient *http.Client
++	issuer     string
++}
++
++type clientMetadata struct {
++	ID               string   `json:"client_id"`
++	RedirectURIs     []string `json:"redirect_uris"`
++	GrantTypes       []string `json:"grant_types"`
++	ResponseTypes    []string `json:"response_types"`
++	TokenAuthMethod  string   `json:"token_endpoint_auth_method"`
++	TokenAuthMethods []string `json:"token_endpoint_auth_methods_supported"`
++}
++
++func newCIMDRepository(repo repository.Repository, issuer string) *cimdRepository {
++	return &cimdRepository{
++		Repository: repo,
++		issuer:     issuer,
++		httpClient: &http.Client{
++			Timeout: 5 * time.Second,
++			CheckRedirect: func(*http.Request, []*http.Request) error {
++				return http.ErrUseLastResponse
++			},
++		},
++	}
++}
++
++// Only fetch ChatGPT's documented metadata URLs. The scoped document may
++// authorize only the redirect associated with that same callback ID.
++func chatGPTCallback(id string) string {
++	if id == chatGPTClientID {
++		return chatGPTRedirect
++	}
++	if match := chatGPTScopedClient.FindStringSubmatch(id); match != nil {
++		return "https://chatgpt.com/connector/oauth/" + match[1]
++	}
++	return ""
++}
++
++func (r *cimdRepository) GetClient(ctx context.Context, id string) (fosite.Client, error) {
++	callback := chatGPTCallback(id)
++	if callback == "" {
++		return r.Repository.GetClient(ctx, id)
++	}
++	req, err := http.NewRequestWithContext(ctx, http.MethodGet, id, nil)
++	if err != nil {
++		return nil, err
++	}
++	req.Header.Set("Accept", "application/json")
++	response, err := r.httpClient.Do(req)
++	if err != nil {
++		return nil, fmt.Errorf("fetch ChatGPT client metadata: %w", err)
++	}
++	defer response.Body.Close()
++	if response.StatusCode != http.StatusOK {
++		return nil, fmt.Errorf("ChatGPT client metadata returned %s", response.Status)
++	}
++	body, err := io.ReadAll(io.LimitReader(response.Body, maxClientMetadataBytes+1))
++	if err != nil {
++		return nil, fmt.Errorf("read ChatGPT client metadata: %w", err)
++	}
++	var doc clientMetadata
++	if len(body) > maxClientMetadataBytes || json.Unmarshal(body, &doc) != nil || doc.ID != id ||
++		!slices.Contains(doc.RedirectURIs, callback) || !slices.Contains(doc.GrantTypes, "authorization_code") ||
++		!slices.Contains(doc.ResponseTypes, "code") || !doc.supportsPublicClient() {
++		return nil, fmt.Errorf("invalid ChatGPT public client metadata")
++	}
++	grants := []string{"authorization_code"}
++	if slices.Contains(doc.GrantTypes, "refresh_token") {
++		grants = append(grants, "refresh_token")
++	}
++	return &fosite.DefaultClient{
++		ID: id, RedirectURIs: []string{callback}, GrantTypes: grants, ResponseTypes: []string{"code"},
++		Audience: []string{r.issuer, mcpResource(r.issuer)}, Public: true,
++	}, nil
++}
++
++func (doc clientMetadata) supportsPublicClient() bool {
++	if doc.TokenAuthMethods != nil {
++		return slices.Contains(doc.TokenAuthMethods, "none")
++	}
++	return doc.TokenAuthMethod == "none"
++}
++
++func mcpResource(issuer string) string {
++	return strings.TrimRight(issuer, "/") + "/mcp"
++}
++
++func invalidCIMDResource(clientID, issuer string, resources []string) bool {
++	return chatGPTCallback(clientID) != "" && len(resources) != 0 &&
++		(len(resources) != 1 || resources[0] != mcpResource(issuer))
++}
+diff --git a/pkg/idp/cimd_test.go b/pkg/idp/cimd_test.go
+new file mode 100644
+index 0000000..b0e0c67
+--- /dev/null
++++ b/pkg/idp/cimd_test.go
+@@ -0,0 +1,129 @@
++package idp
++
++import (
++	"encoding/json"
++	"io"
++	"net/http"
++	"net/url"
++	"strings"
++	"testing"
++
++	"github.com/golang-jwt/jwt/v5"
++	"github.com/stretchr/testify/require"
++	"golang.org/x/oauth2"
++)
++
++const (
++	fixtureClientID = "https://chatgpt.com/oauth/fixture-app/client.json"
++	fixtureCallback = "https://chatgpt.com/connector/oauth/fixture-app"
++)
++
++type metadataTransport func(*http.Request) (*http.Response, error)
++
++func (fn metadataTransport) RoundTrip(r *http.Request) (*http.Response, error) {
++	return fn(r)
++}
++
++func TestCIMDClientBoundary(t *testing.T) {
++	require.Equal(t, chatGPTRedirect, chatGPTCallback(chatGPTClientID))
++	require.Equal(t, fixtureCallback, chatGPTCallback(fixtureClientID))
++	for _, id := range []string{
++		"http://chatgpt.com/oauth/client.json",
++		"https://chatgpt.com.evil.example/oauth/client.json",
++		"https://chatgpt.com@evil.example/oauth/client.json",
++		"https://chatgpt.com/oauth/client.json?x=1",
++		"https://chatgpt.com:444/oauth/client.json",
++		"https://chatgpt.com/oauth/%2e%2e/client.json",
++	} {
++		require.Empty(t, chatGPTCallback(id), id)
++	}
++}
++
++func TestChatGPTCIMD(t *testing.T) {
++	const issuer = "http://localhost:8080"
++	resource := mcpResource(issuer)
++	metadataClient := &http.Client{Transport: metadataTransport(func(request *http.Request) (*http.Response, error) {
++		if request.URL.String() != fixtureClientID || request.Method != http.MethodGet {
++			return nil, &url.Error{Op: request.Method, URL: request.URL.String(), Err: http.ErrNotSupported}
++		}
++		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{
++			"client_id":"` + fixtureClientID + `",
++			"redirect_uris":["` + fixtureCallback + `","https://example.com/disallowed"],
++			"token_endpoint_auth_method":"private_key_jwt",
++			"token_endpoint_auth_methods_supported":["none","private_key_jwt"],
++			"grant_types":["authorization_code","refresh_token","urn:ietf:params:oauth:grant-type:jwt-bearer"],
++			"response_types":["code"]
++		}`))}, nil
++	})}
++	server, _, _ := setupTestServerWithMetadataClient(t, "kvs", metadataClient)
++	browser := &http.Client{Jar: mustCookieJar(t), CheckRedirect: func(*http.Request, []*http.Request) error {
++		return http.ErrUseLastResponse
++	}}
++	config := &oauth2.Config{
++		ClientID: fixtureClientID, RedirectURL: fixtureCallback,
++		Endpoint: oauth2.Endpoint{AuthURL: server.URL + AuthorizationEndpoint},
++	}
++	verifier := oauth2.GenerateVerifier()
++	authURL := config.AuthCodeURL("fixture-state", oauth2.S256ChallengeOption(verifier),
++		oauth2.SetAuthURLParam("resource", resource))
++	badResource := config.AuthCodeURL("fixture-state", oauth2.S256ChallengeOption(verifier),
++		oauth2.SetAuthURLParam("resource", "https://example.com/mcp"))
++	response, err := browser.Get(badResource)
++	require.NoError(t, err)
++	response.Body.Close()
++	badCallback, err := response.Location()
++	require.NoError(t, err)
++	require.Equal(t, "invalid_request", badCallback.Query().Get("error"))
++
++	response, err = browser.Get(authURL)
++	require.NoError(t, err)
++	response.Body.Close()
++	require.Equal(t, http.StatusFound, response.StatusCode)
++	consent, err := response.Location()
++	require.NoError(t, err)
++	require.True(t, strings.HasPrefix(consent.Path, AuthorizationEndpoint+"/"))
++
++	response, err = browser.Post(consent.String(), "application/x-www-form-urlencoded", nil)
++	require.NoError(t, err)
++	response.Body.Close()
++	redirect, err := response.Location()
++	require.NoError(t, err)
++	require.Equal(t, fixtureCallback, redirect.Scheme+"://"+redirect.Host+redirect.Path)
++	require.Equal(t, "fixture-state", redirect.Query().Get("state"))
++	require.NotEmpty(t, redirect.Query().Get("code"))
++
++	code := url.Values{
++		"grant_type": {"authorization_code"}, "client_id": {fixtureClientID},
++		"code": {redirect.Query().Get("code")}, "redirect_uri": {fixtureCallback},
++		"resource": {resource}, "code_verifier": {verifier},
++	}
++	type grant struct {
++		AccessToken  string `json:"access_token"`
++		RefreshToken string `json:"refresh_token"`
++	}
++	exchange := func(form url.Values) grant {
++		t.Helper()
++		res, err := browser.PostForm(server.URL+TokenEndpoint, form)
++		require.NoError(t, err)
++		defer res.Body.Close()
++		body, err := io.ReadAll(res.Body)
++		require.NoError(t, err)
++		require.Equal(t, http.StatusOK, res.StatusCode, "%s", body)
++		var tokens grant
++		require.NoError(t, json.Unmarshal(body, &tokens))
++		require.NotEmpty(t, tokens.AccessToken)
++		require.NotEmpty(t, tokens.RefreshToken)
++		claims := jwt.MapClaims{}
++		_, _, err = jwt.NewParser().ParseUnverified(tokens.AccessToken, claims)
++		require.NoError(t, err)
++		audience, err := claims.GetAudience()
++		require.NoError(t, err)
++		require.Contains(t, audience, resource)
++		return tokens
++	}
++	tokens := exchange(code)
++	exchange(url.Values{
++		"grant_type": {"refresh_token"}, "client_id": {fixtureClientID},
++		"resource": {resource}, "refresh_token": {tokens.RefreshToken},
++	})
++}
+diff --git a/pkg/idp/dcr_security_test.go b/pkg/idp/dcr_security_test.go
+index 61a790d..6c9500e 100644
+--- a/pkg/idp/dcr_security_test.go
++++ b/pkg/idp/dcr_security_test.go
+@@ -61 +61 @@ func TestRegistrationRejectsInsecureRedirectURI(t *testing.T) {
+-		resp, err := http.Post(server.URL+RegistrationEndpoint, "application/json", bytes.NewReader(reqBody))
++		resp, err := http.Post(server.URL+"/test/register", "application/json", bytes.NewReader(reqBody))
+diff --git a/pkg/idp/idp.go b/pkg/idp/idp.go
+index 0028856..3a3fb22 100644
+--- a/pkg/idp/idp.go
++++ b/pkg/idp/idp.go
+@@ -67,0 +68 @@ func NewIDPRouter(
++	repo = newCIMDRepository(repo, externalURL)
+@@ -137 +138 @@ func (a *IDPRouter) SetupRoutes(router gin.IRouter) {
+-	router.POST(RegistrationEndpoint, a.handleRegister)
++	router.POST(RegistrationEndpoint, func(c *gin.Context) { c.Status(http.StatusNotFound) })
+@@ -166,0 +168,5 @@ func (a *IDPRouter) handleAuth(c *gin.Context) {
++	if invalidCIMDResource(ar.GetClient().GetID(), a.externalURL, c.Request.URL.Query()["resource"]) {
++		a.provider.WriteAuthorizeError(ctx, c.Writer, ar, fosite.ErrInvalidRequest.WithHint("Invalid MCP resource."))
++		return
++	}
++
+@@ -256,0 +263,3 @@ func (a *IDPRouter) handleAuthorizationReturn(c *gin.Context) {
++	if chatGPTCallback(ar.GetClient().GetID()) != "" {
++		ar.GrantAudience(mcpResource(a.externalURL))
++	}
+@@ -376,0 +386,9 @@ func (a *IDPRouter) handleToken(c *gin.Context) {
++	clientID := c.PostForm("client_id")
++	if basicID, _, ok := c.Request.BasicAuth(); ok && clientID == "" {
++		clientID = basicID
++	}
++	if invalidCIMDResource(clientID, a.externalURL, c.Request.PostForm["resource"]) {
++		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_target"})
++		return
++	}
++
+@@ -584,0 +603 @@ type authorizationServerResponse struct {
++	ClientIDMetadataDocumentSupported bool     `json:"client_id_metadata_document_supported"`
+@@ -588 +606,0 @@ type authorizationServerResponse struct {
+-	RegistrationEndpoint              string   `json:"registration_endpoint"`
+@@ -610,7 +627,0 @@ func (a *IDPRouter) handleOauthAuthorizationServer(c *gin.Context) {
+-	registrationEndpoint, err := url.JoinPath(a.externalURL, RegistrationEndpoint)
+-	if err != nil {
+-		a.logger.Error("Failed to create registration endpoint URL", zap.Error(err))
+-		c.JSON(500, gin.H{"error": "server_error", "error_description": err.Error()})
+-		return
+-	}
+-
+@@ -617,0 +629 @@ func (a *IDPRouter) handleOauthAuthorizationServer(c *gin.Context) {
++		ClientIDMetadataDocumentSupported: true,
+@@ -621 +632,0 @@ func (a *IDPRouter) handleOauthAuthorizationServer(c *gin.Context) {
+-		RegistrationEndpoint:              registrationEndpoint,
+@@ -626 +637 @@ func (a *IDPRouter) handleOauthAuthorizationServer(c *gin.Context) {
+-		TokenEndpointAuthMethodsSupported: []string{"client_secret_basic", "client_secret_post", "none"},
++		TokenEndpointAuthMethodsSupported: []string{"none"},
+diff --git a/pkg/idp/idp_test.go b/pkg/idp/idp_test.go
+index 744fb95..6bec46c 100644
+--- a/pkg/idp/idp_test.go
++++ b/pkg/idp/idp_test.go
+@@ -34,0 +35,5 @@ func setupTestServerBackend(t *testing.T, backend string, consentText ...string)
++	return setupTestServerWithMetadataClient(t, backend, nil, consentText...)
++}
++
++func setupTestServerWithMetadataClient(t *testing.T, backend string, metadataClient *http.Client, consentText ...string) (*httptest.Server, repository.Repository, string) {
++	t.Helper()
+@@ -89,0 +95,6 @@ func setupTestServerBackend(t *testing.T, backend string, consentText ...string)
++	if metadataClient != nil {
++		idpRouter.repo.(*cimdRepository).httpClient = metadataClient
++	}
++	// Legacy client fixtures are inserted through the upstream registration
++	// handler on a test-only path. The production registration path is closed.
++	router.POST("/test/register", idpRouter.handleRegister)
+@@ -185 +196 @@ func testPrivateClient(t *testing.T, backend string) {
+-	resp, err := http.Post(server.URL+RegistrationEndpoint, "application/json", bytes.NewReader(reqBody))
++	resp, err := http.Post(server.URL+"/test/register", "application/json", bytes.NewReader(reqBody))
+@@ -350 +361 @@ func registerTestClient(t *testing.T, serverURL string) registrationResponse {
+-	resp, err := http.Post(serverURL+RegistrationEndpoint, "application/json", bytes.NewReader(reqBody))
++	resp, err := http.Post(serverURL+"/test/register", "application/json", bytes.NewReader(reqBody))
+@@ -457 +468 @@ func TestPublicClientRequiresPKCE(t *testing.T) {
+-	resp, err := http.Post(server.URL+RegistrationEndpoint, "application/json", bytes.NewReader(reqBody))
++	resp, err := http.Post(server.URL+"/test/register", "application/json", bytes.NewReader(reqBody))
+@@ -673,0 +685 @@ func setupTestServerWithKey(t *testing.T, repo repository.Repository, privKey *r
++	router.POST("/test/register", idpRouter.handleRegister)
+diff --git a/pkg/idp/noauth_test.go b/pkg/idp/noauth_test.go
+index 450831b..7b25059 100644
+--- a/pkg/idp/noauth_test.go
++++ b/pkg/idp/noauth_test.go
+@@ -54,0 +55 @@ func setupTestServerNoAuth(t *testing.T) *httptest.Server {
++	router.POST("/test/register", idpRouter.handleRegister)
+@@ -85 +86 @@ func TestAuthorizationReturnRequiresLogin(t *testing.T) {
+-	resp, err := client.Post(server.URL+RegistrationEndpoint, "application/json", bytes.NewReader(regBody))
++	resp, err := client.Post(server.URL+"/test/register", "application/json", bytes.NewReader(regBody))

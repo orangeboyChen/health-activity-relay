@@ -62,11 +62,21 @@ jobs:
           else
             ./scripts/smoke-image.sh "$LOCAL_IMAGE"
           fi
+      - name: Build and push the OAuth proxy image by digest
+        if: inputs.publish
+        run: |
+          image="ghcr.io/$(printf '%s' "$GITHUB_REPOSITORY" | LC_ALL=C tr '[:upper:]' '[:lower:]')"
+          docker buildx build --platform "linux/$ARCH" --provenance=false \
+            --output "type=image,name=$image,push-by-digest=true,name-canonical=true,push=true" \
+            --metadata-file oauth-image-metadata.json deploy/mcp-oauth
+          jq -er '."containerimage.digest" | select(test("^sha256:[0-9a-f]{64}$"))' oauth-image-metadata.json > "oauth-digest-$ARCH"
       - uses: actions/upload-artifact@v7.0.2
         if: inputs.publish
         with:
           name: digest-${{ matrix.arch }}
-          path: digest-${{ matrix.arch }}
+          path: |
+            digest-${{ matrix.arch }}
+            oauth-digest-${{ matrix.arch }}
           if-no-files-found: error
           overwrite: true
           retention-days: 1

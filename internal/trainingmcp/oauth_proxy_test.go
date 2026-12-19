@@ -23,9 +23,10 @@ import (
 )
 
 const (
-	proxyURL    = "http://proxy.example"
-	chatGPTURL  = "https://chatgpt.com/connector_platform_oauth_redirect"
-	relayBearer = "fixture-relay-read-token"
+	proxyURL        = "http://proxy.example"
+	chatGPTClientID = "https://chatgpt.com/oauth/fixture-app/client.json"
+	chatGPTURL      = "https://chatgpt.com/connector/oauth/fixture-app"
+	relayBearer     = "fixture-relay-read-token"
 )
 
 func TestOAuthProxyImage(t *testing.T) {
@@ -34,10 +35,15 @@ func TestOAuthProxyImage(t *testing.T) {
 		t.Skip("set TEST_MCP_OAUTH_PROXY_IMAGE to exercise the deployment image")
 	}
 
+	cimdCA, tunnel := oauthMetadataFixture(t)
 	var otherUser atomic.Bool
 	var pkceChallenge atomic.Value
 	var relayCalls atomic.Int64
 	dexAndRelay := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodConnect {
+			tunnel(w, r)
+			return
+		}
 		dex := "http://" + r.Host
 		switch r.URL.Path {
 		case "/.well-known/openid-configuration":
@@ -95,7 +101,7 @@ func TestOAuthProxyImage(t *testing.T) {
 	t.Cleanup(dexAndRelay.Close)
 	dexPort := listener.Addr().(*net.TCPAddr).Port
 	origin := fmt.Sprintf("http://host.docker.internal:%d", dexPort)
-	proxyAddr := startOAuthProxy(t, image, origin)
+	proxyAddr := startOAuthProxy(t, image, origin, cimdCA)
 
 	newClient := func() *http.Client {
 		jar, _ := cookiejar.New(nil)
@@ -126,6 +132,21 @@ func TestOAuthProxyImage(t *testing.T) {
 	if discovery.Resource != proxyURL+"/mcp" {
 		t.Fatalf("wrong MCP resource: %s", discovery.Resource)
 	}
+	authorizationMetadata := proxyRequest(t, client, http.MethodGet, proxyURL+"/.well-known/oauth-authorization-server", nil, "", "")
+	var authorization struct {
+		CIMDSupported        bool   `json:"client_id_metadata_document_supported"`
+		RegistrationEndpoint string `json:"registration_endpoint"`
+	}
+	decodeResponse(t, authorizationMetadata, http.StatusOK, &authorization)
+	if !authorization.CIMDSupported || authorization.RegistrationEndpoint != "" {
+		t.Fatal("OAuth metadata must advertise CIMD without dynamic registration")
+	}
+	register := proxyRequest(t, client, http.MethodPost, proxyURL+"/.idp/register",
+		strings.NewReader("{}"), "application/json", "")
+	register.Body.Close()
+	if register.StatusCode != http.StatusNotFound {
+		t.Fatalf("dynamic client registration is still routed: %s", register.Status)
+	}
 	relayRequest := func(client *http.Client, token string) *http.Response {
 		return proxyRequest(t, client, http.MethodPost, proxyURL+"/mcp",
 			strings.NewReader(`{"jsonrpc":"2.0","method":"tools/list","id":1}`), "application/json", token)
@@ -141,15 +162,9 @@ func TestOAuthProxyImage(t *testing.T) {
 		t.Fatal("unauthenticated request reached the Relay")
 	}
 
-	register := proxyRequest(t, client, http.MethodPost, proxyURL+"/.idp/register",
-		strings.NewReader(`{"client_name":"ChatGPT","redirect_uris":["`+chatGPTURL+`"],"token_endpoint_auth_method":"none","grant_types":["authorization_code","refresh_token"],"response_types":["code"]}`), "application/json", "")
-	var app struct {
-		ID string `json:"client_id"`
-	}
-	decodeResponse(t, register, http.StatusCreated, &app)
 	verifier := "fixed-code-verifier-value-long-enough-for-production-format"
 	query := url.Values{
-		"client_id": {app.ID}, "redirect_uri": {chatGPTURL}, "response_type": {"code"},
+		"client_id": {chatGPTClientID}, "redirect_uri": {chatGPTURL}, "response_type": {"code"},
 		"state": {"test-client-state"}, "resource": {proxyURL + "/mcp"},
 		"code_challenge_method": {"S256"}, "code_challenge": {s256(verifier)},
 	}
@@ -173,7 +188,7 @@ func TestOAuthProxyImage(t *testing.T) {
 		t.Fatalf("missing OAuth code: %s (%v)", response.Status, err)
 	}
 	tokenRequest := url.Values{
-		"grant_type": {"authorization_code"}, "client_id": {app.ID},
+		"grant_type": {"authorization_code"}, "client_id": {chatGPTClientID},
 		"code": {redirect.Query().Get("code")}, "redirect_uri": {chatGPTURL},
 		"code_verifier": {verifier}, "resource": {proxyURL + "/mcp"},
 	}
@@ -198,7 +213,7 @@ func TestOAuthProxyImage(t *testing.T) {
 		t.Fatal("proxy did not issue a refresh token")
 	}
 	refresh := url.Values{
-		"grant_type": {"refresh_token"}, "client_id": {app.ID}, "refresh_token": {token.Refresh},
+		"grant_type": {"refresh_token"}, "client_id": {chatGPTClientID}, "refresh_token": {token.Refresh},
 		"resource": {proxyURL + "/mcp"},
 	}
 	renewed := proxyRequest(t, client, http.MethodPost, proxyURL+"/.idp/token",
@@ -210,10 +225,11 @@ func TestOAuthProxyImage(t *testing.T) {
 	}
 }
 
-func startOAuthProxy(t *testing.T, image, origin string) string {
+func startOAuthProxy(t *testing.T, image, origin, cimdCA string) string {
 	t.Helper()
-	dockerOutput(t, "pull", image)
-	args := []string{"run", "--detach", "--rm", "--publish", "127.0.0.1::8081"}
+	args := []string{"run", "--pull=never", "--detach", "--rm", "--publish", "127.0.0.1::8081",
+		"--mount", "type=bind,source=" + cimdCA + ",target=/run/cimd-ca.pem,readonly"}
+
 	if runtime.GOOS == "linux" {
 		args = append(args, "--add-host", "host.docker.internal:host-gateway")
 	}
@@ -224,6 +240,7 @@ func startOAuthProxy(t *testing.T, image, origin string) string {
 		"OIDC_ALLOWED_USERS=owner", "OIDC_USER_ID_FIELD=/sub", "OIDC_SCOPES=openid",
 		"PROXY_BEARER_TOKEN=" + relayBearer, "PROXY_FORWARD_AUTHORIZATION=false",
 		"HTTP_STREAMING_ONLY=true",
+		"HTTPS_PROXY=" + origin, "SSL_CERT_FILE=/run/cimd-ca.pem",
 	} {
 		args = append(args, "--env", value)
 	}

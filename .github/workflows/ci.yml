@@ -25,6 +25,7 @@ jobs:
     name: Go OAuth proxy integration
     runs-on: ubuntu-24.04
     env:
+      MCP_OAUTH_PROXY_IMAGE: health-activity-mcp-oauth:ci
       DEX_CLIENT_SECRET: fixture-client-secret
       DEX_ALLOWED_SUB: fixture-owner
       MCP_READ_TOKEN: fixture-read-token
@@ -37,5 +38,6 @@ jobs:
         run: |
           compose=(docker compose --env-file deploy/mcp-oauth/.env.example -f deploy/mcp-oauth/compose.yaml)
           "${compose[@]}" config --quiet
-          export TEST_MCP_OAUTH_PROXY_IMAGE="$("${compose[@]}" config --images)"
+          "${compose[@]}" build
+          export TEST_MCP_OAUTH_PROXY_IMAGE="$MCP_OAUTH_PROXY_IMAGE"
           go test ./internal/trainingmcp -run '^TestOAuthProxyImage$' -count=1 -v

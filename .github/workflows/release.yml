@@ -95,10 +95,16 @@ jobs:
         run: |
           image="ghcr.io/$(printf '%s' "$GITHUB_REPOSITORY" | LC_ALL=C tr '[:upper:]' '[:lower:]')"
           printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
-          docker buildx imagetools create --tag "$image:$IMAGE_TAG" \
-            "$image@$(cat digests/digest-amd64)" "$image@$(cat digests/digest-arm64)"
-          docker buildx imagetools inspect "$image:$IMAGE_TAG" --raw |
-            jq -e '[.manifests[].platform | "\(.os)/\(.architecture)"] | sort == ["linux/amd64", "linux/arm64"]'
+          publish_image() {
+            local tag="$1" digest_prefix="$2"
+            docker buildx imagetools create --tag "$image:$tag" \
+              "$image@$(cat "digests/${digest_prefix}digest-amd64")" \
+              "$image@$(cat "digests/${digest_prefix}digest-arm64")"
+            docker buildx imagetools inspect "$image:$tag" --raw |
+              jq -e '[.manifests[].platform | "\(.os)/\(.architecture)"] | sort == ["linux/amd64", "linux/arm64"]'
+          }
+          publish_image "$IMAGE_TAG" ""
+          publish_image "mcp-oauth-$IMAGE_TAG" "oauth-"
 
       - name: Create the GitHub release
         run: |

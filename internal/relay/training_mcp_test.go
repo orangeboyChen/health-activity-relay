@@ -16,8 +16,6 @@ import (
 	"github.com/orangeboyChen/health-activity-relay/internal/trainingmcp"
 )
 
-const testMCPToken = "training-test-token"
-
 const healthTrainingFixture = `{"data":{"workouts":[
 	{"id":"other-workout","name":"Running","start":"2025-04-02 02:00:00 +0800","duration":600,"distance":{"qty":1,"units":"km"}},
 	{"id":"private-short-run","name":"Running",
@@ -80,22 +78,24 @@ func (m mockTrainingRepository) GetActivitySeries(_ context.Context, input train
 }
 
 type trainingTestTransport struct {
-	base http.RoundTripper
+	token string
 }
 
 func (t trainingTestTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	request := r.Clone(r.Context())
-	request.Header.Set("Authorization", "Bearer "+testMCPToken)
-	return t.base.RoundTrip(request)
+	if t.token != "" {
+		request.Header.Set("Authorization", "Bearer "+t.token)
+	}
+	return http.DefaultTransport.RoundTrip(request)
 }
 
-func trainingClient(t *testing.T, handler http.Handler) *mcp.ClientSession {
+func trainingClient(t *testing.T, handler http.Handler, token string) *mcp.ClientSession {
 	t.Helper()
 	server := httptest.NewServer(handler)
 	t.Cleanup(server.Close)
 	client := mcp.NewClient(&mcp.Implementation{Name: "training-test", Version: "1"}, nil)
 	session, err := client.Connect(t.Context(), &mcp.StreamableClientTransport{
-		Endpoint: server.URL + "/mcp", HTTPClient: &http.Client{Transport: trainingTestTransport{http.DefaultTransport}},
+		Endpoint: server.URL + "/mcp", HTTPClient: &http.Client{Transport: trainingTestTransport{token}},
 		DisableStandaloneSSE: true,
 	}, nil)
 	if err != nil {
@@ -125,39 +125,21 @@ func callTraining[T any](t *testing.T, session *mcp.ClientSession, name string, 
 	return out
 }
 
-func TestTrainingMCPToolsAndAuthorization(t *testing.T) {
+func TestTrainingMCPToolsAndOrigin(t *testing.T) {
 	data, err := parseTrainingOriginal([]byte(healthTrainingFixture), "json", relaySourceRow{SourceID: "private-short-run"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	mux := http.NewServeMux()
-	mountTrainingMCP(mux, "", mockTrainingRepository{}, slog.Default())
-	w := httptest.NewRecorder()
-	mux.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/mcp", nil))
-	if w.Code != http.StatusNotFound {
-		t.Fatalf("disabled status = %d", w.Code)
-	}
-	mountTrainingMCP(mux, testMCPToken, mockTrainingRepository{data: data}, slog.Default())
-	for _, method := range []string{http.MethodPost, http.MethodGet, http.MethodDelete} {
-		for _, token := range []string{"", "old-public-feed-token", "ingest-token"} {
-			r := httptest.NewRequest(method, "/mcp", nil)
-			r.Header.Set("Authorization", "Bearer "+token)
-			w := httptest.NewRecorder()
-			mux.ServeHTTP(w, r)
-			if w.Code != http.StatusUnauthorized || w.Header().Get("Cache-Control") != "no-store" {
-				t.Fatalf("%s unauthorized response = %d %v", method, w.Code, w.Header())
-			}
-		}
-	}
+	mux.Handle("/mcp", trainingmcp.NewHandler(mockTrainingRepository{data: data}, slog.Default()))
 	r := httptest.NewRequest(http.MethodPost, "/mcp", nil)
-	r.Header.Set("Authorization", "Bearer "+testMCPToken)
 	r.Header.Set("Origin", "https://web.example")
-	w = httptest.NewRecorder()
+	w := httptest.NewRecorder()
 	mux.ServeHTTP(w, r)
 	if w.Code != http.StatusForbidden {
 		t.Fatalf("origin response = %d", w.Code)
 	}
-	session := trainingClient(t, mux)
+	session := trainingClient(t, mux, "")
 	list, err := session.ListTools(t.Context(), nil)
 	if err != nil || len(list.Tools) != 3 {
 		t.Fatalf("tools: %#v (%v)", list, err)
@@ -196,8 +178,8 @@ func TestTrainingMCPRecordedMetricsAndStepBuckets(t *testing.T) {
 		t.Fatal(err)
 	}
 	mux := http.NewServeMux()
-	mountTrainingMCP(mux, testMCPToken, mockTrainingRepository{data: data}, slog.Default())
-	session := trainingClient(t, mux)
+	mux.Handle("/mcp", trainingmcp.NewHandler(mockTrainingRepository{data: data}, slog.Default()))
+	session := trainingClient(t, mux, "")
 	id := trainingmcp.ActivityInput{ActivityID: "private-short-run"}
 	detail := callTraining[trainingmcp.Activity](t, session, "get_activity", id)
 	rec := detail.Recorded
@@ -307,7 +289,8 @@ func TestTrainingTCXAndPaging(t *testing.T) {
 
 func TestManagedTrainingQueries(t *testing.T) {
 	config, management, _ := managedForTest(t)
-	management.MCPReadToken = testMCPToken
+	fixture := newOAuthFixture(t)
+	management.MCP = fixture.config
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	handler, closeDB, err := newManaged(t.Context(), config, management, logger, false)
 	if err != nil {
@@ -331,7 +314,7 @@ func TestManagedTrainingQueries(t *testing.T) {
 		t.Fatal(err)
 	}
 	tcxID := seedArchivedTCX(t, store, original{Name: "training.tcx", Data: []byte(tcxTrainingFixture)})
-	session := trainingClient(t, handler)
+	session := trainingClient(t, handler, fixture.login(handler))
 	input := trainingmcp.SearchInput{Kinds: []string{"run"}, Source: "health", From: "2025-04-02", To: "2025-04-04", MinDistance: 999, MinDuration: 300, Limit: 1}
 	page := callTraining[trainingmcp.Page](t, session, "search_activities", input)
 	if len(page.Activities) != 1 || page.Activities[0].ID != "private-short-run" || page.NextCursor == "" {
@@ -377,21 +360,22 @@ func TestManagedTrainingQueries(t *testing.T) {
 }
 
 func TestTrainingMCPConfigurationAndInputErrors(t *testing.T) {
-	env := func(key string) string {
-		if key == "MCP_READ_TOKEN" {
-			return testMCPToken
-		}
-		return ""
+	values := map[string]string{"MCP_READ_TOKEN": "retired-static-token"}
+	env := func(key string) string { return values[key] }
+	if c, err := ManagementFromEnv(env); err != nil || c.MCP.Enabled() {
+		t.Fatal("legacy token should have no effect")
 	}
+	values["MCP_DEX_CLIENT_ID"] = "test"
 	if _, err := ManagementFromEnv(env); err == nil {
 		t.Fatal("filesystem mode silently accepted MCP configuration")
 	}
-	config := testConfig(t)
-	for _, token := range []string{config.ReadToken, config.IngestToken, "two words", setupToken} {
-		_, _, err := newManaged(t.Context(), config, ManagementConfig{MCPReadToken: token, BootstrapToken: setupToken}, slog.Default(), false)
-		if err == nil || !strings.Contains(err.Error(), "MCP_READ_TOKEN") {
-			t.Fatalf("expected distinct-token error: %v", err)
-		}
+	values["DATABASE_URL"] = "postgres"
+	c, err := ManagementFromEnv(env)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := newManaged(t.Context(), testConfig(t), c, slog.Default(), false); err == nil || !strings.Contains(err.Error(), "MCP_ALLOWED_EMAIL") {
+		t.Fatalf("expected incomplete OAuth configuration error: %v", err)
 	}
 	for _, input := range []trainingmcp.SearchInput{{Source: "unknown"}, {Limit: 101}, {From: "2025-04-03", To: "2025-04-02"}, {Cursor: "broken"}, {MinDistance: -1}} {
 		if !errors.Is(input.Validate(), trainingmcp.ErrInvalidQuery) {
@@ -446,8 +430,8 @@ func TestTrainingDeviceDistanceWithSparseGPS(t *testing.T) {
 func TestTrainingMCPSanitizesStorageErrors(t *testing.T) {
 	mux := http.NewServeMux()
 	repo := mockTrainingRepository{err: errors.New("private object store details")}
-	mountTrainingMCP(mux, testMCPToken, repo, slog.New(slog.NewTextHandler(io.Discard, nil)))
-	session := trainingClient(t, mux)
+	mux.Handle("/mcp", trainingmcp.NewHandler(repo, slog.New(slog.NewTextHandler(io.Discard, nil))))
+	session := trainingClient(t, mux, "")
 	for _, name := range []string{"get_activity_series", "get_activity"} {
 		for _, args := range []trainingmcp.ActivityInput{{ActivityID: "one"}, {ActivityID: " "}} {
 			result, err := session.CallTool(t.Context(), &mcp.CallToolParams{Name: name, Arguments: args})

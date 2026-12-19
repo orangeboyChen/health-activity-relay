@@ -8,6 +8,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/stdlib"
+	"github.com/orangeboyChen/health-activity-relay/internal/mcpoauth"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
@@ -131,7 +132,7 @@ func migratePostgres(ctx context.Context, db *gorm.DB) error {
 		if err := lockRelayState(tx); err != nil {
 			return err
 		}
-		if err := tx.AutoMigrate(&relayStateRow{}, &relayActivityRow{}, &relayOriginalRow{}, &relaySourceRow{}, &relayPasskeyRow{}, &relayImportJob{}, &relayArchiveDeletion{}, &relayOriginalReplay{}, &relayBlogDeployRequest{}); err != nil {
+		if err := tx.AutoMigrate(&relayStateRow{}, &relayActivityRow{}, &relayOriginalRow{}, &relaySourceRow{}, &relayPasskeyRow{}, &relayImportJob{}, &relayArchiveDeletion{}, &relayOriginalReplay{}, &relayBlogDeployRequest{}, &mcpoauth.Grant{}); err != nil {
 			return err
 		}
 		if tx.Migrator().HasIndex(&relayActivityRow{}, "relay_activity_started") {

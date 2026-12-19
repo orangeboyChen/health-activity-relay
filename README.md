@@ -77,18 +77,12 @@ PostgreSQL stores normalized activities, source links and passkey records. RustF
 
 ## Connect an MCP client for training analysis
 
-Set a separate `MCP_READ_TOKEN` in managed mode to enable Streamable HTTP at
-`/mcp`. Generate it with `openssl rand -hex 32` and store it as a secret. The relay
-requires this bearer token for every MCP request. Use HTTPS for remote clients.
-This credential can read unpublished workouts, so give it only to trusted clients.
-
-For Codex, put the same token in the environment of the Codex process and add:
-
-```toml
-[mcp_servers.health_activity]
-url = "https://your-relay.example/mcp"
-bearer_token_env_var = "MCP_READ_TOKEN"
-```
+In managed mode, [configure Dex OAuth](deploy/mcp-oauth/README.md) to enable
+Streamable HTTP on the Relay's existing `/mcp` route. In ChatGPT, use
+`https://your-relay.example/mcp`, select OAuth and Client ID Metadata Document
+(CIMD), and leave the default scopes empty. Sign in with the authorized Dex
+account. This grants read access to private workouts, including precise GPS.
+The old `MCP_READ_TOKEN` setting no longer enables access.
 
 | Tool | Inputs and result |
 | --- | --- |
@@ -124,8 +118,6 @@ linked exports the owning source is preferred. Pass `source` to choose a linked
 alternative. A workout can still be found by search if its archive is unavailable.
 The client can use these measurements to compute training metrics.
 
-For ChatGPT, deploy the optional [Dex-backed MCP OAuth proxy](deploy/mcp-oauth/README.md).
-
 ## Configure Health Auto Export
 
 1. Create a **REST API** automation with the URL `https://your-relay.example/ingest`.
@@ -143,7 +135,7 @@ The app's background execution depends on iOS. In managed mode with the GitHub s
 | --- | --- | --- |
 | `POST /ingest` | Ingest token | `202` after durably queuing a Workouts document |
 | `GET /activities.json` | Read token | Filtered export as `{ "updatedAt": ..., "activities": [...] }` |
-| `POST /mcp` | MCP read token | Read-only private training tools in managed mode |
+| `POST /mcp` | OAuth access token | Read-only private training tools in managed mode |
 | `GET /healthz` | None | `204` when the server is ready |
 
 The blog feed publishes activity IDs, sport kinds, distances in kilometers, durations in minutes, and GPS points in `[longitude, latitude]` order. It includes optional metrics, place labels, and device names used by the blog, when supplied by the original export. An activity tagged in the admin page includes a `race` object with `name` and an optional `url`. The date is a calendar day in Asia/Shanghai, and the `dayOrder` ordinal starts at 1 for the earliest published activity each day. The feed omits start times, original activity IDs, and upload timestamps. Public IDs are derived with the private ingest key. Rotating that key changes the URLs of previously published activities.

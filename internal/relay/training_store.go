@@ -5,8 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log/slog"
-	"net/http"
 
 	"github.com/orangeboyChen/health-activity-relay/internal/trainingmcp"
 	"gorm.io/gorm"
@@ -143,12 +141,6 @@ func (s trainingMCPStore) loadTraining(ctx context.Context, id, source string) (
 	}
 	data, err := parseTrainingOriginal(raw, file.Type, link)
 	return item, data, err
-}
-
-func mountTrainingMCP(mux *http.ServeMux, token string, store trainingmcp.Repository, logger *slog.Logger) {
-	if token != "" {
-		mux.HandleFunc("/mcp", authorize(token, trainingmcp.NewHandler(store, logger).ServeHTTP))
-	}
 }
 
 func (s trainingMCPStore) GetActivity(ctx context.Context, input trainingmcp.ActivityInput) (trainingmcp.Activity, error) {

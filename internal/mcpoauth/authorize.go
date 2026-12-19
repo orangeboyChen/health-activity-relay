@@ -1,0 +1,126 @@
+package mcpoauth
+
+import (
+	"context"
+	"crypto/rand"
+	"io"
+	"net/http"
+	"net/url"
+	"regexp"
+	"slices"
+	"time"
+
+	"golang.org/x/oauth2"
+	"gorm.io/gorm/clause"
+)
+
+const cookieName = "__Host-mcp-login"
+
+var challengePattern = regexp.MustCompile(`^[A-Za-z0-9_-]{43}$`)
+
+func (s *server) authorize(w http.ResponseWriter, r *http.Request) {
+	if len(r.URL.RawQuery) > 16<<10 {
+		http.Error(w, "authorization request too large", http.StatusRequestURITooLong)
+		return
+	}
+	q, err := url.ParseQuery(r.URL.RawQuery)
+	id := q.Get("client_id")
+	if err != nil || !s.validParams(q) || q.Get("response_type") != "code" || q.Get("redirect_uri") == "" || callbackFor(id) != q.Get("redirect_uri") ||
+		q.Get("code_challenge_method") != "S256" || !challengePattern.MatchString(q.Get("code_challenge")) || len(q.Get("state")) > 4096 {
+		http.Error(w, "invalid authorization request", 400)
+		return
+	}
+	if r.Method != http.MethodPost {
+		w.Header().Set("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'; base-uri 'none'")
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		io.WriteString(w, `<!doctype html><html lang="en"><title>Health Activity Relay</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<h1>Allow ChatGPT to read your workouts?</h1>
+<p>ChatGPT will be able to read all activities, including hidden workouts, heart rate and precise GPS routes.</p>
+<form method="post"><button>Continue with Dex</button></form>
+<p>Close this page to cancel.</p></html>`)
+		return
+	}
+	if r.Header.Get("Origin") != s.origin {
+		http.Error(w, "invalid origin", 403)
+		return
+	}
+	doc, ok := s.clientMetadata(r.Context(), id)
+	if !ok {
+		http.Error(w, "invalid ChatGPT client metadata", 400)
+		return
+	}
+	state, verifier := rand.Text(), oauth2.GenerateVerifier()
+	pending := Grant{Hash: digest(state), Kind: "login", Binding: s.binding, ClientID: id, ClientState: q.Get("state"),
+		BrowserHash: digest(verifier), Challenge: q.Get("code_challenge"), Refresh: slices.Contains(doc.Grants, "refresh_token"),
+		ExpiresAt: time.Now().Add(10 * time.Minute)}
+	db := s.db.WithContext(r.Context())
+	if db.Where("expires_at <= ?", time.Now()).Delete(&Grant{}).Error != nil || db.Create(&pending).Error != nil {
+		http.Error(w, "login unavailable", 503)
+		return
+	}
+	http.SetCookie(w, loginCookie(verifier, 600))
+	http.Redirect(w, r, s.dex.AuthCodeURL(state, oauth2.S256ChallengeOption(verifier)), http.StatusSeeOther)
+}
+
+func loginCookie(value string, maxAge int) *http.Cookie {
+	return &http.Cookie{Name: cookieName, Value: value, MaxAge: maxAge, Secure: true, HttpOnly: true, Path: "/", SameSite: http.SameSiteLaxMode}
+}
+
+func (s *server) callback(w http.ResponseWriter, r *http.Request) {
+	q, parseErr := url.ParseQuery(r.URL.RawQuery)
+	cookie, err := r.Cookie(cookieName)
+	if err != nil || parseErr != nil || len(q["state"]) != 1 || len(q["code"]) != 1 || q.Get("state") == "" || q.Get("code") == "" || q.Has("error") {
+		http.Error(w, "invalid login", 400)
+		return
+	}
+	// Consume the browser-bound login once, before contacting Dex.
+	var pending Grant
+	db := s.db.WithContext(r.Context())
+	result := db.Clauses(clause.Returning{}).Where("hash = ? AND kind = 'login' AND binding = ? AND browser_hash = ? AND expires_at > ?",
+		digest(q.Get("state")), s.binding, digest(cookie.Value), time.Now()).Delete(&pending)
+	if result.Error != nil || result.RowsAffected != 1 {
+		http.Error(w, "invalid login", 400)
+		return
+	}
+	http.SetCookie(w, loginCookie("", -1))
+	if !s.owner(r.Context(), q.Get("code"), cookie.Value) {
+		http.Error(w, "not authorized", 403)
+		return
+	}
+	code := rand.Text()
+	grant := Grant{
+		Hash: digest(code), Binding: s.binding, Kind: "code", ClientID: pending.ClientID,
+		Challenge: pending.Challenge, Refresh: pending.Refresh, ExpiresAt: time.Now().Add(time.Minute),
+	}
+	if db.Create(&grant).Error != nil {
+		http.Error(w, "authorization unavailable", 503)
+		return
+	}
+	params := url.Values{"code": {code}}
+	if pending.ClientState != "" {
+		params.Set("state", pending.ClientState)
+	}
+	http.Redirect(w, r, callbackFor(pending.ClientID)+"?"+params.Encode(), http.StatusFound)
+}
+
+// Only use the access token obtained in this server-side PKCE exchange.
+// Dex verifies it at /userinfo. No browser-provided identity is trusted.
+func (s *server) owner(ctx context.Context, code, verifier string) bool {
+	ctx = context.WithValue(ctx, oauth2.HTTPClient, s.client)
+	token, err := s.dex.Exchange(ctx, code, oauth2.VerifierOption(verifier))
+	if err != nil {
+		return false
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.issuer+"/userinfo", nil)
+	if err != nil {
+		return false
+	}
+	token.SetAuthHeader(req)
+	var profile struct {
+		Subject  string `json:"sub"`
+		Email    string `json:"email"`
+		Verified bool   `json:"email_verified"`
+	}
+	return s.readJSON(req, &profile) && profile.Subject != "" && profile.Verified && profile.Email == s.email
+}

@@ -1,70 +1,44 @@
-# ChatGPT MCP with Dex
+# Connect ChatGPT to the Relay
 
-The Relay image includes a Go MCP Auth Proxy based on upstream v2.11.3. Run the
-proxy in its own container with `/mcp-auth-proxy` as the entrypoint. It implements
-ChatGPT Client ID Metadata Documents (CIMD), OAuth discovery, and PKCE. Dex
-authenticates the user before the proxy sends the internal Relay bearer token
-to the Relay.
+The managed Relay serves MCP and OAuth on its existing HTTP listener (default
+`:8080`). Use the standard release image and expose the Relay over HTTPS.
+Preserve the public port in `ADMIN_ORIGIN` and forward the paths unchanged.
 
-## Deploy
+1. Register a confidential client in Dex. Set its redirect URI to
+   `<ADMIN_ORIGIN>/.auth/oidc/callback`. The Dex connector must supply a
+   verified email for the owner.
+2. Set these variables on the Relay and restart it.
 
-1. In Dex, register a confidential OIDC client such as `health-activity-mcp`.
-   Set its callback to `<MCP_OAUTH_PUBLIC_URL>/.auth/oidc/callback`.
-2. Copy [`.env.example`](.env.example) to `.env`. Set the public HTTPS origin, Dex
-   issuer and credentials, and your exact Dex `sub` as `DEX_ALLOWED_SUB`. Use
-   the private Relay **origin** for `RELAY_ORIGIN`; the proxy preserves the
-   incoming `/mcp` path. Set `MCP_READ_TOKEN` to the value already used by Relay.
-   Supply the Dex secret and the Relay token through your deployment's secrets.
-3. Run `docker compose up -d --build` from this directory. In Kubernetes, use
-   the standard Relay release image for the proxy Deployment and set its command
-   to `["/mcp-auth-proxy"]`. Pass the private Relay origin in `args`:
+   | Variable | Value |
+   | --- | --- |
+   | `MCP_DEX_ISSUER` | Dex issuer, e.g. `https://dex.example.com` |
+   | `MCP_DEX_CLIENT_ID` | Dex client ID, e.g. `health-activity-mcp` |
+   | `MCP_DEX_CLIENT_SECRET` | Confidential client secret shared with Dex |
+   | `MCP_ALLOWED_EMAIL` | One exact verified email address |
 
-   ```yaml
-   image: ghcr.io/orangeboychen/health-activity-relay:<version>
-   command: ["/mcp-auth-proxy"]
-   args: ["http://health-activity-relay.tools.svc.cluster.local"]
-   env:
-     - name: LISTEN
-       value: ":8080"
-   ports:
-     - name: http
-       containerPort: 8080
-   ```
+3. Open `<ADMIN_ORIGIN>/.well-known/oauth-protected-resource/mcp` and check
+   that `resource` is `<ADMIN_ORIGIN>/mcp`. An unauthenticated POST to
+   `/mcp` returns HTTP 401 with a challenge pointing to that metadata.
+4. In ChatGPT, add `<ADMIN_ORIGIN>/mcp` and select **OAuth** and **Client ID
+   Metadata Document (CIMD)**. Leave default scopes empty. Confirm access,
+   sign in with Dex and check the three read-only tools.
 
-   Set the proxy Service and its ingress backend to port 8080 as well.
-   The Relay and the proxy have separate Pod IPs and can both listen on 8080.
+The Relay serves authorization metadata at
+`/.well-known/oauth-authorization-server` and uses `/.idp/auth` and
+`/.idp/token` for the authorization code flow. Only ChatGPT's public CIMD
+clients and their matching redirects are accepted. S256 PKCE is required.
+The Relay needs outbound HTTPS to ChatGPT and Dex. Dynamic registration is disabled.
 
-   Keep one proxy replica and persist `/data`, which contains its signing keys
-   and OAuth state. Renew the state and keys if you change the allowed owner
-   and need to revoke the previous owner's grants.
-4. Route the OAuth HTTPS hostname to the proxy Service. Compose maps the proxy's
-   port 8080 to a loopback host port controlled by `MCP_OAUTH_LOCAL_PORT`.
-   When using Traefik, route the MCP path and OAuth endpoints only.
-   The proxy otherwise passes authenticated paths to the backend. For example:
+## Upgrading from the separate proxy
 
-   ```yaml
-   match: >-
-     Host(`activity-mcp.example.com`) &&
-     (Path(`/mcp`) ||
-      Path(`/.well-known/oauth-protected-resource`) ||
-      Path(`/.well-known/oauth-protected-resource/mcp`) ||
-      Path(`/.well-known/oauth-authorization-server`) ||
-      Path(`/.well-known/jwks.json`) ||
-      PathPrefix(`/.auth/`) || Path(`/.idp/auth`) ||
-      PathPrefix(`/.idp/auth/`) || Path(`/.idp/token`))
-   ```
+Remove the proxy and its route after the configured Relay is running. Update
+the Dex callback and reconnect ChatGPT using the Relay URL. Remove the old
+`MCP_READ_TOKEN` setting. Static MCP credentials and previous proxy grants no
+longer work. When all four MCP settings are absent, `/mcp` is disabled.
+Ingest and blog feed credentials are unchanged.
 
-   Use `GET /healthz` on the container for its internal readiness check.
-5. In ChatGPT, add `<MCP_OAUTH_PUBLIC_URL>/mcp` under **Plugins → Add custom MCP
-   server**, select **OAuth**, choose **Client ID Metadata Document (CIMD)**, and
-   leave the default scopes blank. Then sign in and scan the Relay's three tools.
-
-The proxy publishes discovery at `/.well-known/oauth-protected-resource/mcp`.
-An unauthenticated POST to `/mcp` should return `401` with a Bearer challenge
-pointing to that document. A Relay read token belongs on the internal
-connection and cannot authenticate a ChatGPT request to the proxy.
-
-CIMD accepts ChatGPT's HTTPS metadata URLs and their corresponding ChatGPT
-redirects. The proxy uses the public-client `none` token authentication method
-with S256 PKCE. Dex still authorizes the account before the proxy issues a Relay
-access token. The proxy does not accept new dynamic client registrations.
+PostgreSQL stores credential digests in `relay_mcp_grants`. Access tokens
+last up to one hour. Refresh tokens rotate on use and require a new login
+after 30 days. Replaying a used refresh token revokes the session. To revoke
+all grants immediately, delete the rows in that table. No proxy data volume
+is needed.

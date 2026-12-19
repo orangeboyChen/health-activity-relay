@@ -51,25 +51,16 @@ jobs:
             --metadata-file image-metadata.json .
           digest=$(jq -er '."containerimage.digest" | select(test("^sha256:[0-9a-f]{64}$"))' image-metadata.json)
           printf 'ref=%s@%s\n' "$image" "$digest" >> "$GITHUB_OUTPUT"
-      - uses: actions/setup-go@v7.1.0
-        with:
-          go-version-file: go.mod
-      - name: Exercise the Relay and OAuth entrypoints
+      - name: Exercise ingest, recovery and export in Docker
         env:
           REGISTRY_IMAGE: ${{ steps.platform.outputs.ref }}
-          DEX_CLIENT_SECRET: fixture-client-secret
-          DEX_ALLOWED_SUB: fixture-owner
-          MCP_READ_TOKEN: fixture-read-token
         run: |
-          image="${REGISTRY_IMAGE:-$LOCAL_IMAGE}"
           if [[ -n "$REGISTRY_IMAGE" ]]; then
-            docker pull --platform "linux/$ARCH" "$image"
-          fi
-          ./scripts/smoke-image.sh "$image"
-          docker compose --env-file deploy/mcp-oauth/.env.example -f deploy/mcp-oauth/compose.yaml config --quiet
-          TEST_MCP_OAUTH_PROXY_IMAGE="$image" go test ./internal/trainingmcp -run '^TestOAuthProxyImage$' -count=1 -v
-          if [[ -n "$REGISTRY_IMAGE" ]]; then
+            docker pull --platform "linux/$ARCH" "$REGISTRY_IMAGE"
+            ./scripts/smoke-image.sh "$REGISTRY_IMAGE"
             printf '%s\n' "${REGISTRY_IMAGE##*@}" > "digest-$ARCH"
+          else
+            ./scripts/smoke-image.sh "$LOCAL_IMAGE"
           fi
       - uses: actions/upload-artifact@v7.0.2
         if: inputs.publish

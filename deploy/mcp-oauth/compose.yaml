@@ -1,7 +1,8 @@
 services:
   mcp-oauth:
-    image: "${MCP_OAUTH_PROXY_IMAGE:-health-activity-mcp-oauth:local}"
-    build: .
+    image: health-activity-relay:local
+    build: ../..
+    entrypoint: ["/mcp-auth-proxy"]
     command: ["${RELAY_ORIGIN:?Set the private origin of the Relay service}"]
     environment:
       EXTERNAL_URL: "${MCP_OAUTH_PUBLIC_URL:?Set the proxy HTTPS origin}"

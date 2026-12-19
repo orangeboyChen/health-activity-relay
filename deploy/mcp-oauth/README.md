@@ -1,11 +1,10 @@
 # ChatGPT MCP with Dex
 
-Deploy the Go MCP Auth Proxy alongside the Relay. This image builds a patched
-version of upstream v2.11.3 with ChatGPT Client ID Metadata Documents (CIMD),
-OAuth discovery, and PKCE. It signs the user in
-with Dex and authorizes the exact subject from Dex's authenticated userinfo
-response. After OAuth succeeds, the proxy sends the internal Relay bearer token
-to the Relay. The existing Codex endpoint can continue to use its current token.
+The Relay image includes a Go MCP Auth Proxy based on upstream v2.11.3. Run the
+proxy in its own container with `/mcp-auth-proxy` as the entrypoint. It implements
+ChatGPT Client ID Metadata Documents (CIMD), OAuth discovery, and PKCE. Dex
+authenticates the user before the proxy sends the internal Relay bearer token
+to the Relay.
 
 ## Deploy
 
@@ -16,12 +15,19 @@ to the Relay. The existing Codex endpoint can continue to use its current token.
    the private Relay **origin** for `RELAY_ORIGIN`; the proxy preserves the
    incoming `/mcp` path. Set `MCP_READ_TOKEN` to the value already used by Relay.
    Supply the Dex secret and the Relay token through your deployment's secrets.
-3. Run `docker compose up -d --build` from this directory. For Kubernetes, use
-   `ghcr.io/orangeboychen/health-activity-relay:mcp-oauth-<release-version>` with
-   the same command and environment. The release version in the image tag omits
-   the leading `v`. Keep one replica and persist `/data`, where the
-   proxy stores its signing keys and OAuth state. Renew the state and keys if
-   you change the allowed owner and need to revoke the previous owner's grants.
+3. Run `docker compose up -d --build` from this directory. In Kubernetes, use
+   the standard Relay release image for the proxy Deployment and set its command
+   to `["/mcp-auth-proxy"]`. Pass the private Relay origin in `args`:
+
+   ```yaml
+   image: ghcr.io/orangeboychen/health-activity-relay:<version>
+   command: ["/mcp-auth-proxy"]
+   args: ["http://health-activity-relay.tools.svc.cluster.local"]
+   ```
+
+   Keep one proxy replica and persist `/data`, which contains its signing keys
+   and OAuth state. Renew the state and keys if you change the allowed owner
+   and need to revoke the previous owner's grants.
 4. Route a dedicated HTTPS hostname to port 8081. The Compose port binds to
    loopback. When using Traefik, route the MCP path and OAuth endpoints only.
    The proxy otherwise passes authenticated paths to the backend. For example:

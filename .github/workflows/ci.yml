@@ -20,24 +20,3 @@ jobs:
   image:
     name: Native image smoke tests
     uses: ./.github/workflows/native-image.yml
-
-  mcp-oauth:
-    name: Go OAuth proxy integration
-    runs-on: ubuntu-24.04
-    env:
-      MCP_OAUTH_PROXY_IMAGE: health-activity-mcp-oauth:ci
-      DEX_CLIENT_SECRET: fixture-client-secret
-      DEX_ALLOWED_SUB: fixture-owner
-      MCP_READ_TOKEN: fixture-read-token
-    steps:
-      - uses: actions/checkout@v7.0.1
-      - uses: actions/setup-go@v7.1.0
-        with:
-          go-version-file: go.mod
-      - name: Validate the deployment and exercise OAuth
-        run: |
-          compose=(docker compose --env-file deploy/mcp-oauth/.env.example -f deploy/mcp-oauth/compose.yaml)
-          "${compose[@]}" config --quiet
-          "${compose[@]}" build
-          export TEST_MCP_OAUTH_PROXY_IMAGE="$MCP_OAUTH_PROXY_IMAGE"
-          go test ./internal/trainingmcp -run '^TestOAuthProxyImage$' -count=1 -v

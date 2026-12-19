@@ -228,13 +228,14 @@ func TestOAuthProxyImage(t *testing.T) {
 func startOAuthProxy(t *testing.T, image, origin, cimdCA string) string {
 	t.Helper()
 	args := []string{"run", "--pull=never", "--detach", "--rm", "--publish", "127.0.0.1::8081",
+		"--entrypoint", "/mcp-auth-proxy", "--read-only", "--volume", "/data",
 		"--mount", "type=bind,source=" + cimdCA + ",target=/run/cimd-ca.pem,readonly"}
 
 	if runtime.GOOS == "linux" {
 		args = append(args, "--add-host", "host.docker.internal:host-gateway")
 	}
 	for _, value := range []string{
-		"EXTERNAL_URL=" + proxyURL, "NO_AUTO_TLS=true", "LISTEN=:8081",
+		"EXTERNAL_URL=" + proxyURL, "NO_AUTO_TLS=true", "LISTEN=:8081", "DATA_PATH=/data",
 		"OIDC_CONFIGURATION_URL=" + origin + "/.well-known/openid-configuration",
 		"OIDC_CLIENT_ID=fixture-client", "OIDC_CLIENT_SECRET=fixture-secret",
 		"OIDC_ALLOWED_USERS=owner", "OIDC_USER_ID_FIELD=/sub", "OIDC_SCOPES=openid",

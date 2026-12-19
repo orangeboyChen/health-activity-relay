@@ -2,6 +2,7 @@ package relay
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"io"
@@ -21,29 +22,31 @@ import (
 )
 
 type ManagementConfig struct {
-	DatabaseURL    string
-	Endpoint       string
-	Bucket         string
-	Region         string
-	AccessKey      string
-	SecretKey      string
-	Origin         string
-	RPID           string
-	RPDisplayName  string
-	ActivityZone   string
-	MCP            mcpoauth.Config
-	BootstrapToken string
-	BlogRepository string
-	BlogToken      string
-	TCXLimit       int64
-	ImportLegacy   bool
-	OpenSetup      bool
+	DatabaseURL     string
+	Endpoint        string
+	Bucket          string
+	Region          string
+	AccessKey       string
+	SecretKey       string
+	Origin          string
+	RPID            string
+	RPDisplayName   string
+	ActivityZone    string
+	MCP             mcpoauth.Config
+	MCPPublicOrigin string
+	BootstrapToken  string
+	BlogRepository  string
+	BlogToken       string
+	TCXLimit        int64
+	ImportLegacy    bool
+	OpenSetup       bool
 }
 
 // ManagementFromEnv supports the standalone filesystem relay when DATABASE_URL is absent.
 func ManagementFromEnv(env func(string) string) (ManagementConfig, error) {
 	c := ManagementConfig{
 		DatabaseURL: env("DATABASE_URL"), Endpoint: env("S3_ENDPOINT"),
+		MCPPublicOrigin: env("MCP_PUBLIC_ORIGIN"),
 		MCP: mcpoauth.Config{
 			Issuer: env("MCP_DEX_ISSUER"), ClientID: env("MCP_DEX_CLIENT_ID"),
 			ClientSecret: env("MCP_DEX_CLIENT_SECRET"), Email: env("MCP_ALLOWED_EMAIL"),
@@ -95,7 +98,9 @@ func newManaged(ctx context.Context, config Config, c ManagementConfig, logger *
 	if c.BootstrapToken != "" && (c.BootstrapToken == config.IngestToken || c.BootstrapToken == config.ReadToken) {
 		return nil, nil, errors.New("the administrator setup token must be different from the relay API tokens")
 	}
-	if err := c.MCP.Validate(c.Origin); err != nil {
+	// Trust only configured origins, never a request Host or forwarding header.
+	mcpOrigin := cmp.Or(c.MCPPublicOrigin, c.Origin)
+	if err := c.MCP.Validate(mcpOrigin); err != nil {
 		return nil, nil, err
 	}
 	objects, err := newS3Archive(c)
@@ -152,7 +157,7 @@ func newManaged(ctx context.Context, config Config, c ManagementConfig, logger *
 	mux := relayMux(config, logger, s, enqueue)
 	admin.mount(mux)
 	if c.MCP.Enabled() {
-		c.MCP.Mount(mux, c.Origin, db, trainingmcp.NewHandler(trainingMCPStore{s, config.MaxBodyBytes, c.TCXLimit}, logger))
+		c.MCP.Mount(mux, mcpOrigin, db, trainingmcp.NewHandler(trainingMCPStore{s, config.MaxBodyBytes, c.TCXLimit}, logger))
 	}
 	return mux, closeDB, nil
 }

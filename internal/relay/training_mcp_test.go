@@ -291,6 +291,7 @@ func TestManagedTrainingQueries(t *testing.T) {
 	config, management, _ := managedForTest(t)
 	fixture := newOAuthFixture(t)
 	management.MCP = fixture.config
+	management.MCPPublicOrigin = publicMCPOrigin
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	handler, closeDB, err := newManaged(t.Context(), config, management, logger, false)
 	if err != nil {

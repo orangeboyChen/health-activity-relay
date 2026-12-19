@@ -1,7 +1,6 @@
 package mcpoauth
 
 import (
-	"context"
 	"crypto/rand"
 	"io"
 	"net/http"
@@ -38,7 +37,7 @@ func (s *server) authorize(w http.ResponseWriter, r *http.Request) {
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <h1>Allow ChatGPT to read your workouts?</h1>
 <p>ChatGPT will be able to read all activities, including hidden workouts, heart rate and precise GPS routes.</p>
-<form method="post"><button>Continue with Dex</button></form>
+<form method="post"><button>Continue to sign in</button></form>
 <p>Close this page to cancel.</p></html>`)
 		return
 	}
@@ -51,6 +50,11 @@ func (s *server) authorize(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid ChatGPT client metadata", 400)
 		return
 	}
+	provider := s.discoverProvider(r.Context())
+	if provider == nil {
+		http.Error(w, "identity provider unavailable", 503)
+		return
+	}
 	state, verifier := rand.Text(), oauth2.GenerateVerifier()
 	pending := Grant{Hash: digest(state), Kind: "login", Binding: s.binding, ClientID: id, ClientState: q.Get("state"),
 		BrowserHash: digest(verifier), Challenge: q.Get("code_challenge"), Refresh: slices.Contains(doc.Grants, "refresh_token"),
@@ -61,7 +65,7 @@ func (s *server) authorize(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	http.SetCookie(w, loginCookie(pending.Hash, verifier, 600))
-	http.Redirect(w, r, s.dex.AuthCodeURL(state, oauth2.S256ChallengeOption(verifier)), http.StatusSeeOther)
+	http.Redirect(w, r, provider.oauth.AuthCodeURL(state, oauth2.S256ChallengeOption(verifier), oauth2.SetAuthURLParam("nonce", pending.Hash)), http.StatusSeeOther)
 }
 
 func loginCookie(stateHash, value string, maxAge int) *http.Cookie {
@@ -76,7 +80,7 @@ func (s *server) callback(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid login", 400)
 		return
 	}
-	// Consume the browser-bound login once, before contacting Dex.
+	// Consume the browser-bound login once, before contacting the provider.
 	var pending Grant
 	db := s.db.WithContext(r.Context())
 	result := db.Clauses(clause.Returning{}).Where("hash = ? AND kind = 'login' AND binding = ? AND browser_hash = ? AND expires_at > ?",
@@ -86,7 +90,7 @@ func (s *server) callback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	http.SetCookie(w, loginCookie(stateHash, "", -1))
-	if !s.owner(r.Context(), q.Get("code"), cookie.Value) {
+	if !s.owner(r.Context(), q.Get("code"), cookie.Value, stateHash) {
 		http.Error(w, "not authorized", 403)
 		return
 	}
@@ -104,25 +108,4 @@ func (s *server) callback(w http.ResponseWriter, r *http.Request) {
 		params.Set("state", pending.ClientState)
 	}
 	http.Redirect(w, r, callbackFor(pending.ClientID)+"?"+params.Encode(), http.StatusFound)
-}
-
-// Only use the access token obtained in this server-side PKCE exchange.
-// Dex verifies it at /userinfo. No browser-provided identity is trusted.
-func (s *server) owner(ctx context.Context, code, verifier string) bool {
-	ctx = context.WithValue(ctx, oauth2.HTTPClient, s.client)
-	token, err := s.dex.Exchange(ctx, code, oauth2.VerifierOption(verifier))
-	if err != nil {
-		return false
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.issuer+"/userinfo", nil)
-	if err != nil {
-		return false
-	}
-	token.SetAuthHeader(req)
-	var profile struct {
-		Subject  string `json:"sub"`
-		Email    string `json:"email"`
-		Verified bool   `json:"email_verified"`
-	}
-	return s.readJSON(req, &profile) && profile.Subject != "" && profile.Verified && profile.Email == s.email
 }

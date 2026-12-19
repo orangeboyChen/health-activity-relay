@@ -1,6 +1,9 @@
 package relay
 
 import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"encoding/json"
 	"io"
 	"log/slog"
@@ -12,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-jose/go-jose/v4"
 	"github.com/orangeboyChen/health-activity-relay/internal/mcpoauth"
 	"golang.org/x/oauth2"
 )
@@ -20,20 +24,27 @@ const (
 	publicMCPOrigin = "https://workouts.example"
 	chatID          = "https://chatgpt.com/oauth/fixture-app/client.json"
 	chatRedirect    = "https://chatgpt.com/connector/oauth/fixture-app"
-	dexOrigin       = "https://dex.example"
+	providerOrigin  = "https://id.example/realms/owner"
 	email           = "owner@example.com"
 )
 
 type oauthFixture struct {
-	t                          *testing.T
-	config                     mcpoauth.Config
-	challenge, owner, metadata string
-	verified                   bool
+	signing                          *ecdsa.PrivateKey
+	nonce                            string
+	wrongNonce, direct, wrongSubject bool
+	t                                *testing.T
+	config                           mcpoauth.Config
+	challenge, owner, metadata       string
+	verified                         bool
 }
 
 func newOAuthFixture(t *testing.T) *oauthFixture {
-	f := &oauthFixture{t: t, owner: email, verified: true, metadata: chatID}
-	f.config = mcpoauth.Config{Issuer: dexOrigin, ClientID: "relay", ClientSecret: "fixture-secret", Email: email, Transport: f}
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := &oauthFixture{signing: key, t: t, owner: email, verified: true, metadata: chatID}
+	f.config = mcpoauth.Config{Issuer: providerOrigin, ClientID: "relay", ClientSecret: "fixture-secret", Email: email, Transport: f}
 	return f
 }
 
@@ -42,23 +53,51 @@ func newOAuthFixture(t *testing.T) *oauthFixture {
 func (f *oauthFixture) RoundTrip(r *http.Request) (*http.Response, error) {
 	var body any
 	switch r.URL.String() {
+	case providerOrigin + "/.well-known/openid-configuration":
+		body = map[string]any{"issuer": providerOrigin, "authorization_endpoint": providerOrigin + "/protocol/openid-connect/auth", "token_endpoint": providerOrigin + "/protocol/openid-connect/token", "jwks_uri": providerOrigin + "/certs", "userinfo_endpoint": providerOrigin + "/profile", "id_token_signing_alg_values_supported": []string{"ES256"}}
+	case providerOrigin + "/certs":
+		body = jose.JSONWebKeySet{Keys: []jose.JSONWebKey{{Key: &f.signing.PublicKey, Use: "sig", Algorithm: "ES256"}}}
 	case chatID:
 		body = map[string]any{
 			"client_id": f.metadata, "redirect_uris": []string{chatRedirect},
 			"token_endpoint_auth_method": "private_key_jwt", "token_endpoint_auth_methods_supported": []string{"none", "private_key_jwt"},
 			"response_types": []string{"code"}, "grant_types": []string{"authorization_code", "refresh_token"},
 		}
-	case dexOrigin + "/token":
+	case providerOrigin + "/protocol/openid-connect/token":
 		user, secret, ok := r.BasicAuth()
-		if !ok || user != "relay" || secret != "fixture-secret" || r.FormValue("code") != "dex-code" || r.FormValue("redirect_uri") != publicMCPOrigin+"/.auth/oidc/callback" || oauth2.S256ChallengeFromVerifier(r.FormValue("code_verifier")) != f.challenge {
-			f.t.Fatal("invalid Dex exchange")
+		if !ok || user != "relay" || secret != "fixture-secret" || r.FormValue("code") != "provider-code" || r.FormValue("redirect_uri") != publicMCPOrigin+"/.auth/oidc/callback" || oauth2.S256ChallengeFromVerifier(r.FormValue("code_verifier")) != f.challenge {
+			f.t.Fatal("invalid OIDC exchange")
 		}
-		body = map[string]any{"access_token": "dex-token", "token_type": "Bearer", "expires_in": 3600}
-	case dexOrigin + "/userinfo":
-		if r.Header.Get("Authorization") != "Bearer dex-token" {
-			f.t.Fatal("missing Dex token")
+		signer, err := jose.NewSigner(jose.SigningKey{Algorithm: jose.ES256, Key: f.signing}, nil)
+		if err != nil {
+			f.t.Fatal(err)
 		}
-		body = map[string]any{"sub": "fixture", "email": f.owner, "email_verified": f.verified}
+		claims := map[string]any{"iss": providerOrigin, "aud": f.config.ClientID, "exp": time.Now().Add(time.Minute).Unix(), "sub": "fixture", "nonce": f.nonce}
+		if f.wrongNonce {
+			claims["nonce"] = "wrong"
+		}
+		if f.direct {
+			claims["email"], claims["email_verified"] = f.owner, f.verified
+		}
+		data, _ := json.Marshal(claims)
+		signed, err := signer.Sign(data)
+		if err != nil {
+			f.t.Fatal(err)
+		}
+		id, err := signed.CompactSerialize()
+		if err != nil {
+			f.t.Fatal(err)
+		}
+		body = map[string]any{"id_token": id, "access_token": "provider-token", "token_type": "Bearer", "expires_in": 3600}
+	case providerOrigin + "/profile":
+		if r.Header.Get("Authorization") != "Bearer provider-token" {
+			f.t.Fatal("missing OIDC token")
+		}
+		subject := "fixture"
+		if f.wrongSubject {
+			subject = "someone-else"
+		}
+		body = map[string]any{"sub": subject, "email": f.owner, "email_verified": f.verified}
 	default:
 		f.t.Fatalf("unexpected upstream URL %s", r.URL)
 	}
@@ -99,15 +138,19 @@ func (f *oauthFixture) authorize(h http.Handler, verifier string, status int) st
 	}
 	res := f.do(h, oauthRequest("POST", path), 303).Result()
 	location, err := res.Location()
-	if err != nil || location.Scheme+"://"+location.Host+location.Path != dexOrigin+"/auth" || location.Query().Get("code_challenge_method") != "S256" || location.Query().Get("state") == "" {
-		f.t.Fatal("invalid Dex redirect")
+	if err != nil || location.Scheme+"://"+location.Host+location.Path != providerOrigin+"/protocol/openid-connect/auth" || location.Query().Get("code_challenge_method") != "S256" || location.Query().Get("state") == "" {
+		f.t.Fatal("invalid OIDC redirect")
+	}
+	f.nonce = location.Query().Get("nonce")
+	if f.nonce == "" {
+		f.t.Fatal("missing nonce")
 	}
 	f.challenge = location.Query().Get("code_challenge")
 	cookie := res.Cookies()[0]
 	if !cookie.Secure || !cookie.HttpOnly || cookie.SameSite != http.SameSiteLaxMode {
 		f.t.Fatal("insecure login cookie")
 	}
-	callback := "/.auth/oidc/callback?code=dex-code&state=" + location.Query().Get("state")
+	callback := "/.auth/oidc/callback?code=provider-code&state=" + location.Query().Get("state")
 	f.do(h, oauthRequest("GET", callback), 400)
 	r := oauthRequest("GET", callback)
 	r.AddCookie(cookie)
@@ -154,9 +197,12 @@ func (f *oauthFixture) login(h http.Handler) string {
 }
 
 func TestManagedMCPOAuth(t *testing.T) {
-	config, management, disabled := managedForTest(t)
+	config, management, openMCP := managedForTest(t)
 	f := newOAuthFixture(t)
-	f.do(disabled, oauthRequest("POST", "/mcp"), 404)
+	if tools, err := trainingClient(t, openMCP, "").ListTools(t.Context(), nil); err != nil || len(tools.Tools) != 3 {
+		t.Fatalf("open tools: %v", err)
+	}
+	f.do(openMCP, oauthRequest("GET", "/.well-known/oauth-authorization-server"), 404)
 	management.MCP = f.config
 	management.MCPPublicOrigin = publicMCPOrigin + "/"
 	open := func() http.Handler {
@@ -196,7 +242,7 @@ func TestManagedMCPOAuth(t *testing.T) {
 			}
 		}
 	}
-	for _, token := range []string{"", "retired-static-token", "dex-token", config.ReadToken, config.IngestToken} {
+	for _, token := range []string{"", "retired-static-token", "provider-token", config.ReadToken, config.IngestToken} {
 		reject(h, token)
 	}
 	verifier := oauth2.GenerateVerifier()
@@ -218,6 +264,13 @@ func TestManagedMCPOAuth(t *testing.T) {
 	f.verified = false
 	f.authorize(h, verifier, 403)
 	f.verified = true
+	f.wrongNonce = true
+	f.authorize(h, verifier, 403)
+	f.wrongNonce = false
+	f.wrongSubject = true
+	f.authorize(h, verifier, 403)
+	f.wrongSubject = false
+	f.direct = true
 	code := f.authorize(h, verifier, 302)
 	for key, value := range map[string]string{"client_id": "https://chatgpt.com/oauth/client.json", "code_verifier": oauth2.GenerateVerifier(), "resource": adminOrigin + "/mcp", "redirect_uri": chatRedirect + "2", "grant_type": "password", "client_secret": "secret"} {
 		params := codeParams(code, verifier)
@@ -281,7 +334,7 @@ func TestManagedMCPOverlappingLogins(t *testing.T) {
 	t.Cleanup(closeDB)
 	jar, _ := cookiejar.New(nil)
 	origin, _ := url.Parse(publicMCPOrigin)
-	type login struct{ verifier, challenge, callback string }
+	type login struct{ verifier, challenge, nonce, callback string }
 	var tabs [2]login
 	for i := range tabs {
 		verifier := oauth2.GenerateVerifier()
@@ -291,13 +344,14 @@ func TestManagedMCPOverlappingLogins(t *testing.T) {
 		}
 		res := f.do(h, req, 303).Result()
 		jar.SetCookies(origin, res.Cookies())
-		dex, err := res.Location()
+		redirectURL, err := res.Location()
 		if err != nil {
 			t.Fatal(err)
 		}
-		tabs[i] = login{verifier, dex.Query().Get("code_challenge"), "/.auth/oidc/callback?code=dex-code&state=" + dex.Query().Get("state")}
+		tabs[i] = login{verifier, redirectURL.Query().Get("code_challenge"), redirectURL.Query().Get("nonce"), "/.auth/oidc/callback?code=provider-code&state=" + redirectURL.Query().Get("state")}
 	}
 	for _, tab := range tabs {
+		f.nonce = tab.nonce
 		f.challenge = tab.challenge
 		req := oauthRequest("GET", tab.callback)
 		for _, cookie := range jar.Cookies(origin) {
@@ -319,7 +373,7 @@ func TestManagedMCPOverlappingLogins(t *testing.T) {
 func TestMCPPublicOriginConfig(t *testing.T) {
 	env := map[string]string{
 		"DATABASE_URL": "postgres", "ADMIN_ORIGIN": adminOrigin, "MCP_PUBLIC_ORIGIN": publicMCPOrigin,
-		"MCP_DEX_CLIENT_ID": "relay", "MCP_DEX_CLIENT_SECRET": "fixture-secret", "MCP_DEX_ISSUER": dexOrigin, "MCP_ALLOWED_EMAIL": email,
+		"OAUTH_CLIENT_ID": "relay", "OAUTH_CLIENT_SECRET": "fixture-secret", "OAUTH_ISSUER": providerOrigin, "OAUTH_ALLOWED_EMAIL": email,
 	}
 	cfg, err := ManagementFromEnv(func(key string) string { return env[key] })
 	if err != nil || cfg.MCPPublicOrigin != publicMCPOrigin || cfg.Origin != adminOrigin {

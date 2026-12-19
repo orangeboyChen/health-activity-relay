@@ -5,6 +5,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/http/cookiejar"
 	"net/http/httptest"
 	"net/url"
 	"strings"
@@ -246,4 +247,50 @@ func TestManagedMCPOAuth(t *testing.T) {
 	reject(h, next)
 	refreshParams.Set("refresh_token", rotated)
 	f.exchange(h, refreshParams, 400)
+}
+
+func TestManagedMCPOverlappingLogins(t *testing.T) {
+	config, management, _ := managedForTest(t)
+	f := newOAuthFixture(t)
+	management.MCP = f.config
+	h, closeDB, err := newManaged(t.Context(), config, management, slog.Default(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(closeDB)
+	jar, _ := cookiejar.New(nil)
+	origin, _ := url.Parse(adminOrigin)
+	type login struct{ verifier, challenge, callback string }
+	var tabs [2]login
+	for i := range tabs {
+		verifier := oauth2.GenerateVerifier()
+		req := oauthRequest("POST", "/.idp/auth?"+authParams(verifier).Encode())
+		for _, cookie := range jar.Cookies(origin) {
+			req.AddCookie(cookie)
+		}
+		res := f.do(h, req, 303).Result()
+		jar.SetCookies(origin, res.Cookies())
+		dex, err := res.Location()
+		if err != nil {
+			t.Fatal(err)
+		}
+		tabs[i] = login{verifier, dex.Query().Get("code_challenge"), "/.auth/oidc/callback?code=dex-code&state=" + dex.Query().Get("state")}
+	}
+	for _, tab := range tabs {
+		f.challenge = tab.challenge
+		req := oauthRequest("GET", tab.callback)
+		for _, cookie := range jar.Cookies(origin) {
+			req.AddCookie(cookie)
+		}
+		res := f.do(h, req, 302).Result()
+		jar.SetCookies(origin, res.Cookies())
+		redirect, err := res.Location()
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.exchange(h, codeParams(redirect.Query().Get("code"), tab.verifier), 200)
+	}
+	if len(jar.Cookies(origin)) != 0 {
+		t.Fatal("completed login left cookies behind")
+	}
 }

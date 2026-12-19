@@ -14,7 +14,8 @@ import (
 	"gorm.io/gorm/clause"
 )
 
-const cookieName = "__Host-mcp-login"
+// Keep the verifier scoped to this login even if another tab starts one.
+const loginCookiePrefix = "__Host-mcp-login-"
 
 var challengePattern = regexp.MustCompile(`^[A-Za-z0-9_-]{43}$`)
 
@@ -59,17 +60,18 @@ func (s *server) authorize(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "login unavailable", 503)
 		return
 	}
-	http.SetCookie(w, loginCookie(verifier, 600))
+	http.SetCookie(w, loginCookie(pending.Hash, verifier, 600))
 	http.Redirect(w, r, s.dex.AuthCodeURL(state, oauth2.S256ChallengeOption(verifier)), http.StatusSeeOther)
 }
 
-func loginCookie(value string, maxAge int) *http.Cookie {
-	return &http.Cookie{Name: cookieName, Value: value, MaxAge: maxAge, Secure: true, HttpOnly: true, Path: "/", SameSite: http.SameSiteLaxMode}
+func loginCookie(stateHash, value string, maxAge int) *http.Cookie {
+	return &http.Cookie{Name: loginCookiePrefix + stateHash, Value: value, MaxAge: maxAge, Secure: true, HttpOnly: true, Path: "/", SameSite: http.SameSiteLaxMode}
 }
 
 func (s *server) callback(w http.ResponseWriter, r *http.Request) {
 	q, parseErr := url.ParseQuery(r.URL.RawQuery)
-	cookie, err := r.Cookie(cookieName)
+	stateHash := digest(q.Get("state"))
+	cookie, err := r.Cookie(loginCookiePrefix + stateHash)
 	if err != nil || parseErr != nil || len(q["state"]) != 1 || len(q["code"]) != 1 || q.Get("state") == "" || q.Get("code") == "" || q.Has("error") {
 		http.Error(w, "invalid login", 400)
 		return
@@ -78,12 +80,12 @@ func (s *server) callback(w http.ResponseWriter, r *http.Request) {
 	var pending Grant
 	db := s.db.WithContext(r.Context())
 	result := db.Clauses(clause.Returning{}).Where("hash = ? AND kind = 'login' AND binding = ? AND browser_hash = ? AND expires_at > ?",
-		digest(q.Get("state")), s.binding, digest(cookie.Value), time.Now()).Delete(&pending)
+		stateHash, s.binding, digest(cookie.Value), time.Now()).Delete(&pending)
 	if result.Error != nil || result.RowsAffected != 1 {
 		http.Error(w, "invalid login", 400)
 		return
 	}
-	http.SetCookie(w, loginCookie("", -1))
+	http.SetCookie(w, loginCookie(stateHash, "", -1))
 	if !s.owner(r.Context(), q.Get("code"), cookie.Value) {
 		http.Error(w, "not authorized", 403)
 		return

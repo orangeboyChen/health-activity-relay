@@ -43,9 +43,9 @@ func (c Config) Validate(origin string) error {
 	}
 	for _, raw := range []string{c.Issuer, origin} {
 		u, err := url.Parse(raw)
-		if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" ||
-			(raw == origin && strings.TrimSuffix(u.Path, "/") != "") {
-			return errors.New("MCP requires an HTTPS MCP_DEX_ISSUER and ADMIN_ORIGIN")
+		if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || strings.Contains(raw, "#") ||
+			(raw == origin && u.EscapedPath() != "" && u.EscapedPath() != "/") {
+			return errors.New("MCP requires an HTTPS MCP_DEX_ISSUER and an HTTPS origin in MCP_PUBLIC_ORIGIN or ADMIN_ORIGIN")
 		}
 	}
 	return nil

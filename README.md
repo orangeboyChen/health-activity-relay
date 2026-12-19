@@ -78,7 +78,9 @@ PostgreSQL stores normalized activities, source links and passkey records. RustF
 ## Connect an MCP client for training analysis
 
 In managed mode, [configure Dex OAuth](deploy/mcp-oauth/README.md) to enable
-Streamable HTTP on the Relay's existing `/mcp` route. In ChatGPT, use
+Streamable HTTP on the Relay's existing `/mcp` route. If ChatGPT reaches the
+Relay through a different hostname, set `MCP_PUBLIC_ORIGIN` to that HTTPS origin
+and update the Dex redirect URI. In ChatGPT, use
 `https://your-relay.example/mcp`, select OAuth and Client ID Metadata Document
 (CIMD), and leave the default scopes empty. Sign in with the authorized Dex
 account. This grants read access to private workouts, including precise GPS.

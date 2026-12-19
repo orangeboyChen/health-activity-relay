@@ -23,13 +23,23 @@ to the Relay.
    image: ghcr.io/orangeboychen/health-activity-relay:<version>
    command: ["/mcp-auth-proxy"]
    args: ["http://health-activity-relay.tools.svc.cluster.local"]
+   env:
+     - name: LISTEN
+       value: ":8080"
+   ports:
+     - name: http
+       containerPort: 8080
    ```
+
+   Set the proxy Service and its ingress backend to port 8080 as well.
+   The Relay and the proxy have separate Pod IPs and can both listen on 8080.
 
    Keep one proxy replica and persist `/data`, which contains its signing keys
    and OAuth state. Renew the state and keys if you change the allowed owner
    and need to revoke the previous owner's grants.
-4. Route a dedicated HTTPS hostname to port 8081. The Compose port binds to
-   loopback. When using Traefik, route the MCP path and OAuth endpoints only.
+4. Route the OAuth HTTPS hostname to the proxy Service. Compose maps the proxy's
+   port 8080 to a loopback host port controlled by `MCP_OAUTH_LOCAL_PORT`.
+   When using Traefik, route the MCP path and OAuth endpoints only.
    The proxy otherwise passes authenticated paths to the backend. For example:
 
    ```yaml

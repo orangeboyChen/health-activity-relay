@@ -7,7 +7,7 @@ services:
     environment:
       EXTERNAL_URL: "${MCP_OAUTH_PUBLIC_URL:?Set the proxy HTTPS origin}"
       NO_AUTO_TLS: "true"
-      LISTEN: ":8081"
+      LISTEN: ":8080"
       DATA_PATH: /data
       OIDC_CONFIGURATION_URL: "${DEX_ISSUER:?Set the Dex issuer without a trailing slash}/.well-known/openid-configuration"
       OIDC_CLIENT_ID: "${DEX_CLIENT_ID:?Set the confidential Dex client ID}"
@@ -20,7 +20,7 @@ services:
       PROXY_FORWARD_AUTHORIZATION: "false"
       HTTP_STREAMING_ONLY: "true"
     ports:
-      - "127.0.0.1:${MCP_OAUTH_LOCAL_PORT:-8081}:8081"
+      - "127.0.0.1:${MCP_OAUTH_LOCAL_PORT:-8081}:8080"
     volumes:
       - oauth-data:/data
     restart: unless-stopped

@@ -227,7 +227,7 @@ func TestOAuthProxyImage(t *testing.T) {
 
 func startOAuthProxy(t *testing.T, image, origin, cimdCA string) string {
 	t.Helper()
-	args := []string{"run", "--pull=never", "--detach", "--rm", "--publish", "127.0.0.1::8081",
+	args := []string{"run", "--pull=never", "--detach", "--rm", "--publish", "127.0.0.1::8080",
 		"--entrypoint", "/mcp-auth-proxy", "--read-only", "--volume", "/data",
 		"--mount", "type=bind,source=" + cimdCA + ",target=/run/cimd-ca.pem,readonly"}
 
@@ -235,7 +235,7 @@ func startOAuthProxy(t *testing.T, image, origin, cimdCA string) string {
 		args = append(args, "--add-host", "host.docker.internal:host-gateway")
 	}
 	for _, value := range []string{
-		"EXTERNAL_URL=" + proxyURL, "NO_AUTO_TLS=true", "LISTEN=:8081", "DATA_PATH=/data",
+		"EXTERNAL_URL=" + proxyURL, "NO_AUTO_TLS=true", "LISTEN=:8080", "DATA_PATH=/data",
 		"OIDC_CONFIGURATION_URL=" + origin + "/.well-known/openid-configuration",
 		"OIDC_CLIENT_ID=fixture-client", "OIDC_CLIENT_SECRET=fixture-secret",
 		"OIDC_ALLOWED_USERS=owner", "OIDC_USER_ID_FIELD=/sub", "OIDC_SCOPES=openid",
@@ -247,7 +247,7 @@ func startOAuthProxy(t *testing.T, image, origin, cimdCA string) string {
 	}
 	id := strings.TrimSpace(dockerOutput(t, append(args, image, origin)...))
 	t.Cleanup(func() { _ = exec.Command("docker", "rm", "--force", "--volumes", id).Run() })
-	addr := strings.TrimSpace(dockerOutput(t, "port", id, "8081/tcp"))
+	addr := strings.TrimSpace(dockerOutput(t, "port", id, "8080/tcp"))
 	client := &http.Client{Timeout: time.Second}
 	for deadline := time.Now().Add(15 * time.Second); time.Now().Before(deadline); {
 		response, err := client.Get("http://" + addr + "/healthz")

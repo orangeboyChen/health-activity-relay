@@ -47,11 +47,8 @@ func ManagementFromEnv(env func(string) string) (ManagementConfig, error) {
 	c := ManagementConfig{
 		DatabaseURL: env("DATABASE_URL"), Endpoint: env("S3_ENDPOINT"),
 		MCPPublicOrigin: env("MCP_PUBLIC_ORIGIN"),
-		MCP: mcpoauth.Config{
-			Issuer: env("MCP_DEX_ISSUER"), ClientID: env("MCP_DEX_CLIENT_ID"),
-			ClientSecret: env("MCP_DEX_CLIENT_SECRET"), Email: env("MCP_ALLOWED_EMAIL"),
-		},
-		Bucket: env("S3_BUCKET"), Region: env("S3_REGION"), AccessKey: env("S3_ACCESS_KEY"),
+		MCP:             mcpoauth.FromEnv(env),
+		Bucket:          env("S3_BUCKET"), Region: env("S3_REGION"), AccessKey: env("S3_ACCESS_KEY"),
 		SecretKey: env("S3_SECRET_KEY"), Origin: env("ADMIN_ORIGIN"),
 		RPID: env("WEBAUTHN_RP_ID"), RPDisplayName: env("WEBAUTHN_RP_DISPLAY_NAME"), ActivityZone: env("ACTIVITY_TIME_ZONE"),
 		BootstrapToken: env("ADMIN_BOOTSTRAP_TOKEN"), TCXLimit: 64 * 1024 * 1024,
@@ -156,9 +153,7 @@ func newManaged(ctx context.Context, config Config, c ManagementConfig, logger *
 	}
 	mux := relayMux(config, logger, s, enqueue)
 	admin.mount(mux)
-	if c.MCP.Enabled() {
-		c.MCP.Mount(mux, mcpOrigin, db, trainingmcp.NewHandler(trainingMCPStore{s, config.MaxBodyBytes, c.TCXLimit}, logger))
-	}
+	c.MCP.Mount(mux, mcpOrigin, db, trainingmcp.NewHandler(trainingMCPStore{s, config.MaxBodyBytes, c.TCXLimit}, logger))
 	return mux, closeDB, nil
 }
 

@@ -366,7 +366,7 @@ func TestTrainingMCPConfigurationAndInputErrors(t *testing.T) {
 	if c, err := ManagementFromEnv(env); err != nil || c.MCP.Enabled() {
 		t.Fatal("legacy token should have no effect")
 	}
-	values["MCP_DEX_CLIENT_ID"] = "test"
+	values["OAUTH_CLIENT_ID"] = "test"
 	if _, err := ManagementFromEnv(env); err == nil {
 		t.Fatal("filesystem mode silently accepted MCP configuration")
 	}
@@ -375,7 +375,7 @@ func TestTrainingMCPConfigurationAndInputErrors(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := newManaged(t.Context(), testConfig(t), c, slog.Default(), false); err == nil || !strings.Contains(err.Error(), "MCP_ALLOWED_EMAIL") {
+	if _, _, err := newManaged(t.Context(), testConfig(t), c, slog.Default(), false); err == nil || !strings.Contains(err.Error(), "OAUTH_ALLOWED_EMAIL") {
 		t.Fatalf("expected incomplete OAuth configuration error: %v", err)
 	}
 	for _, input := range []trainingmcp.SearchInput{{Source: "unknown"}, {Limit: 101}, {From: "2025-04-03", To: "2025-04-02"}, {Cursor: "broken"}, {MinDistance: -1}} {

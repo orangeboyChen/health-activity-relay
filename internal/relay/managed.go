@@ -22,40 +22,42 @@ import (
 )
 
 type ManagementConfig struct {
-	DatabaseURL     string
-	Endpoint        string
-	Bucket          string
-	Region          string
-	AccessKey       string
-	SecretKey       string
-	Origin          string
-	RPID            string
-	RPDisplayName   string
-	ActivityZone    string
-	MCP             mcpoauth.Config
-	MCPPublicOrigin string
-	BootstrapToken  string
-	BlogRepository  string
-	BlogToken       string
-	TCXLimit        int64
-	ImportLegacy    bool
-	OpenSetup       bool
+	DatabaseURL       string
+	Endpoint          string
+	Bucket            string
+	Region            string
+	AccessKey         string
+	SecretKey         string
+	Origin            string
+	RPID              string
+	RPDisplayName     string
+	ActivityZone      string
+	MCP               mcpoauth.Config
+	MCPPublicOrigin   string
+	WorkoutEventsHost string
+	BootstrapToken    string
+	BlogRepository    string
+	BlogToken         string
+	TCXLimit          int64
+	ImportLegacy      bool
+	OpenSetup         bool
 }
 
 // ManagementFromEnv supports the standalone filesystem relay when DATABASE_URL is absent.
 func ManagementFromEnv(env func(string) string) (ManagementConfig, error) {
 	c := ManagementConfig{
 		DatabaseURL: env("DATABASE_URL"), Endpoint: env("S3_ENDPOINT"),
-		MCPPublicOrigin: env("MCP_PUBLIC_ORIGIN"),
-		MCP:             mcpoauth.FromEnv(env),
-		Bucket:          env("S3_BUCKET"), Region: env("S3_REGION"), AccessKey: env("S3_ACCESS_KEY"),
+		MCPPublicOrigin:   env("MCP_PUBLIC_ORIGIN"),
+		WorkoutEventsHost: env("MCP_EVENTS_CALLBACK_HOST"),
+		MCP:               mcpoauth.FromEnv(env),
+		Bucket:            env("S3_BUCKET"), Region: env("S3_REGION"), AccessKey: env("S3_ACCESS_KEY"),
 		SecretKey: env("S3_SECRET_KEY"), Origin: env("ADMIN_ORIGIN"),
 		RPID: env("WEBAUTHN_RP_ID"), RPDisplayName: env("WEBAUTHN_RP_DISPLAY_NAME"), ActivityZone: env("ACTIVITY_TIME_ZONE"),
 		BootstrapToken: env("ADMIN_BOOTSTRAP_TOKEN"), TCXLimit: 64 * 1024 * 1024,
 		BlogRepository: env("BLOG_GITHUB_REPOSITORY"), BlogToken: env("BLOG_GITHUB_TOKEN"),
 	}
 	if c.DatabaseURL == "" {
-		if c.MCP.Enabled() {
+		if c.MCP.Enabled() || c.WorkoutEventsHost != "" {
 			return c, errors.New("MCP OAuth requires managed storage (DATABASE_URL)")
 		}
 		return c, nil
@@ -100,6 +102,9 @@ func newManaged(ctx context.Context, config Config, c ManagementConfig, logger *
 	if err := c.MCP.Validate(mcpOrigin); err != nil {
 		return nil, nil, err
 	}
+	if c.WorkoutEventsHost != "" && (!c.MCP.Enabled() || !validWorkoutCallbackHost(c.WorkoutEventsHost)) {
+		return nil, nil, errors.New("MCP_EVENTS_CALLBACK_HOST requires OAuth and an exact HTTPS callback hostname")
+	}
 	objects, err := newS3Archive(c)
 	if err != nil {
 		return nil, nil, err
@@ -124,10 +129,16 @@ func newManaged(ctx context.Context, config Config, c ManagementConfig, logger *
 		return nil, nil, err
 	}
 	var enqueue enqueueImport
+	if c.WorkoutEventsHost != "" {
+		s.events = &workoutEvents{db: db, binding: c.MCP.EventBinding(mcpOrigin), host: c.WorkoutEventsHost, client: workoutWebhookClient(), logger: logger}
+	}
 	if worker {
 		queue := managedImports{store: s, objects: objects, logger: logger, wake: make(chan struct{}, 1)}
 		workerCtx, stop := context.WithCancel(ctx)
 		var workers sync.WaitGroup
+		if s.events != nil {
+			workers.Go(func() { s.events.run(workerCtx) })
+		}
 		if admin.blog != nil {
 			queue.store.blogFeedKey = []byte(config.IngestToken)
 			workers.Go(func() { runBlogDeployWorker(workerCtx, s.db, admin.blog, logger) })
@@ -153,7 +164,11 @@ func newManaged(ctx context.Context, config Config, c ManagementConfig, logger *
 	}
 	mux := relayMux(config, logger, s, enqueue)
 	admin.mount(mux)
-	c.MCP.Mount(mux, mcpOrigin, db, trainingmcp.NewHandler(trainingMCPStore{s, config.MaxBodyBytes, c.TCXLimit}, logger))
+	trainingHandler := trainingmcp.NewHandler(trainingMCPStore{s, config.MaxBodyBytes, c.TCXLimit}, logger)
+	if s.events != nil {
+		trainingHandler = s.events.wrap(trainingHandler)
+	}
+	c.MCP.Mount(mux, mcpOrigin, db, trainingHandler)
 	return mux, closeDB, nil
 }
 

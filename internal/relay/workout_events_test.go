@@ -1,0 +1,217 @@
+package relay
+
+import (
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"net/netip"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/auth"
+	"github.com/orangeboyChen/health-activity-relay/internal/mcpoauth"
+	"github.com/orangeboyChen/health-activity-relay/internal/trainingmcp"
+)
+
+type workoutRoundTrip func(*http.Request) (*http.Response, error)
+
+func (f workoutRoundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func exerciseEventRPC(t *testing.T, handler http.Handler, method, params string, bearer bool) map[string]json.RawMessage {
+	t.Helper()
+	req := httptest.NewRequest("POST", "https://relay.example/mcp", strings.NewReader(fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":%q,"params":%s}`, method, params)))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	if bearer {
+		req.Header.Set("Authorization", "Bearer synthetic")
+	}
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+	result := map[string]json.RawMessage{}
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &result) != nil {
+		t.Fatalf("%s: HTTP %d: %s", method, w.Code, w.Body.String())
+	}
+	return result
+}
+
+func eventTestHandler(e workoutEvents) http.Handler {
+	tools := trainingmcp.NewHandler(mockTrainingRepository{}, slog.Default())
+	return auth.RequireBearerToken(func(_ context.Context, token string, _ *http.Request) (*auth.TokenInfo, error) {
+		if token != "synthetic" {
+			return nil, auth.ErrInvalidToken
+		}
+		return &auth.TokenInfo{UserID: e.binding, Expiration: time.Now().Add(time.Hour), Extra: map[string]any{"grant": "test-grant"}}, nil
+	}, nil)(e.wrap(tools))
+}
+
+func TestWorkoutEventDiscoverAndCallbackPolicy(t *testing.T) {
+	e := workoutEvents{host: "events.example.com", binding: "synthetic"}
+	handler := eventTestHandler(e)
+	found := exerciseEventRPC(t, handler, "initialize", `{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"test","version":"1"}}`, true)
+	if raw := string(found["result"]); !strings.Contains(raw, `"events":{}`) || !strings.Contains(raw, `"tools"`) {
+		t.Fatalf("invalid capabilities: %s", raw)
+	}
+	found = exerciseEventRPC(t, handler, "events/list", "{}", true)
+	if raw := string(found["result"]); !strings.Contains(raw, workoutCreated) || !strings.Contains(raw, "activity_id") || !strings.Contains(raw, "kinds") {
+		t.Fatalf("invalid catalog: %s", raw)
+	}
+	found = exerciseEventRPC(t, handler, "tools/list", "{}", true)
+	if !strings.Contains(string(found["result"]), "get_activity") {
+		t.Fatal("training tools lost")
+	}
+	found = exerciseEventRPC(t, handler, "events/subscribe", `{"name":"workout.created","delivery":{"mode":"webhook","url":"https://other.example/a"}}`, true)
+	if !strings.Contains(string(found["error"]), "-32602") {
+		t.Fatalf("wrong callback accepted: %s", found)
+	}
+	req := httptest.NewRequest("POST", "/mcp", strings.NewReader("{}"))
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+	if w.Code != 401 {
+		t.Fatalf("anonymous status %d", w.Code)
+	}
+	for _, raw := range []string{"http://events.example.com/a", "https://events.example.com:443/a", "https://other.example/a", "https://user@events.example.com/a", "https://events.example.com/a#fragment"} {
+		if e.allowedCallback(raw) {
+			t.Fatalf("allowed %s", raw)
+		}
+	}
+	if !validWorkoutCallbackHost(e.host) || validWorkoutCallbackHost("https://events.example.com") || !e.allowedCallback("https://events.example.com/c/123") {
+		t.Fatal("callback configuration check failed")
+	}
+	for _, ip := range []string{"10.1.2.3", "100.64.0.1", "127.0.0.1", "192.0.2.1", "169.254.169.254", "::1", "::ffff:10.1.2.3", "2002:0a01:0203::", "fc00::1"} {
+		if publicCallbackIP(netip.MustParseAddr(ip)) {
+			t.Fatalf("accepted nonpublic IP %s", ip)
+		}
+	}
+	if !publicCallbackIP(netip.MustParseAddr("1.1.1.1")) || !publicCallbackIP(netip.MustParseAddr("2606:4700:4700::1111")) {
+		t.Fatal("public IP blocked")
+	}
+}
+
+func TestWorkoutEventSignedTransport(t *testing.T) {
+	secret := []byte("test key only 012345678901234567890")
+	e := workoutEvents{host: "events.example.com", client: &http.Client{Transport: workoutRoundTrip(func(r *http.Request) (*http.Response, error) {
+		raw, _ := io.ReadAll(r.Body)
+		id, stamp := r.Header.Get("webhook-id"), r.Header.Get("webhook-timestamp")
+		mac := hmac.New(sha256.New, secret)
+		_, _ = fmt.Fprintf(mac, "%s.%s.%s", id, stamp, raw)
+		if id != "msg_test" || stamp == "" || r.Header.Get("X-MCP-Subscription-Id") != "sub_test" || r.Header.Get("webhook-signature") != "v1,"+base64.StdEncoding.EncodeToString(mac.Sum(nil)) {
+			t.Fatal("invalid webhook signature or headers")
+		}
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"challenge":"challenge"}`))}, nil
+	})}}
+	code, challenge := e.post(t.Context(), workoutSubscription{ID: "sub_test", URL: "https://events.example.com/test", Secret: secret}, "msg_test", []byte(`{"type":"verification","challenge":"challenge"}`), true)
+	if code != 200 || challenge != "challenge" {
+		t.Fatal("challenge not returned")
+	}
+}
+
+type workoutTestArchive struct{ objectArchive }
+
+func (workoutTestArchive) put(context.Context, string, []byte) error { return nil }
+
+func TestManagedWorkoutEventLifecycle(t *testing.T) {
+	db, closeDB, err := openPostgres(t.Context(), databaseForTest(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeDB()
+	if err := db.Create(&mcpoauth.Grant{Hash: "test-grant", Binding: "test-binding", Kind: "active", ExpiresAt: time.Now().Add(time.Hour)}).Error; err != nil {
+		t.Fatal(err)
+	}
+	var sent []string
+	var attempts []string
+	verifyCount := 0
+	failNext := true
+	e := workoutEvents{db: db, binding: "test-binding", host: "events.example.com", logger: slog.Default(), client: &http.Client{Transport: workoutRoundTrip(func(r *http.Request) (*http.Response, error) {
+		raw, _ := io.ReadAll(r.Body)
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &fields); err != nil {
+			t.Fatal(err)
+		}
+		body, status := "{}", 204
+		if len(fields["challenge"]) != 0 {
+			verifyCount++
+			body = fmt.Sprintf(`{"challenge":%s}`, fields["challenge"])
+			status = 200
+		} else {
+			attempts = append(attempts, r.Header.Get("webhook-id"))
+			if failNext {
+				failNext = false
+				status = 503
+			} else {
+				sent = append(sent, string(fields["data"]))
+			}
+		}
+		return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(body))}, nil
+	})}}
+	handler := eventTestHandler(e)
+	secret := "whsec_" + base64.StdEncoding.EncodeToString(make([]byte, 32))
+	send := func(method, kinds, path string) map[string]json.RawMessage {
+		t.Helper()
+		return exerciseEventRPC(t, handler, method, fmt.Sprintf(`{"name":"workout.created","arguments":%s,"delivery":{"mode":"webhook","url":"https://events.example.com/%s","secret":%q}}`, kinds, path, secret), true)
+	}
+	for i := 0; i < 2; i++ {
+		if res := send("events/subscribe", "{}", "all"); res["result"] == nil {
+			t.Fatalf("subscribe: %s", res)
+		}
+	}
+	if res := send("events/subscribe", `{"kinds":["run"]}`, "run"); res["result"] == nil {
+		t.Fatalf("subscribe: %s", res)
+	}
+	if verifyCount != 2 {
+		t.Fatalf("duplicate verification %d", verifyCount)
+	}
+	store := postgresStore{db: db, archive: workoutTestArchive{}, events: &e}
+	ingest := func(id, name string, stamp time.Time) {
+		t.Helper()
+		upload := fmt.Sprintf(`{"data":{"workouts":[{"id":%q,"name":%q,"start":%q,"duration":1200,"distance":{"qty":3,"units":"km"}}]}}`, id, name, stamp.UTC().Format(time.RFC3339))
+		if err := store.ingestBody(t.Context(), []byte(upload)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	now := time.Now().Truncate(time.Second)
+	ingest("synthetic-strength", "Traditional Strength Training", now)
+	ingest("synthetic-strength", "Traditional Strength Training", now)
+	ingest("old", "Traditional Strength Training", now.Add(-72*time.Hour))
+	// Simulates a restarted worker using the same database; retries retain IDs.
+	restarted := e
+	deliver := func(want bool) {
+		t.Helper()
+		if ok, err := restarted.deliver(t.Context()); err != nil || ok != want {
+			t.Fatalf("deliver %v, %v", ok, err)
+		}
+	}
+	deliver(true)
+	deliver(false)
+	if err := db.Model(&workoutDelivery{}).Where("attempts = 1").Update("next_attempt", now.Add(-time.Second)).Error; err != nil {
+		t.Fatal(err)
+	}
+	deliver(true)
+	deliver(false)
+	if len(attempts) != 2 || attempts[0] != attempts[1] || len(sent) != 1 || sent[0] != `{"activity_id":"synthetic-strength","kind":"strength"}` {
+		t.Fatalf("incorrect sends: %v %v", attempts, sent)
+	}
+	if res := send("events/unsubscribe", "{}", "all"); res["result"] == nil {
+		t.Fatalf("unsubscribe: %s", res)
+	}
+	ingest("unsubscribed-strength", "Traditional Strength Training", now.Add(-time.Minute))
+	deliver(false)
+	ingest("synthetic-run", "Running", now.Add(-2*time.Minute))
+	deliver(true)
+	if len(sent) != 2 || !strings.Contains(sent[1], `"kind":"run"`) {
+		t.Fatalf("missing run: %v", sent)
+	}
+	if err := db.Delete(&mcpoauth.Grant{Hash: "test-grant"}).Error; err != nil {
+		t.Fatal(err)
+	}
+	ingest("revoked-run", "Running", now.Add(-3*time.Minute))
+	deliver(false)
+}

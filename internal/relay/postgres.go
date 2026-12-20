@@ -38,6 +38,7 @@ type postgresStore struct {
 	db          *gorm.DB
 	archive     objectArchive
 	blogFeedKey []byte
+	events      *workoutEvents
 }
 
 func archiveName(file original) relayOriginalRow {
@@ -234,7 +235,11 @@ func (s postgresStore) importFiles(ctx context.Context, source string, files []i
 				candidates[object.ID] = struct{}{}
 			}
 			for _, item := range file.Workouts {
-				updated, err := applyImport(tx, item.sourceOr(source), object.ID, item, merges[item.Key], replaying, candidates)
+				var created func(*gorm.DB, activity) error
+				if s.events != nil && !replaying {
+					created = s.events.enqueue
+				}
+				updated, err := applyImport(tx, item.sourceOr(source), object.ID, item, merges[item.Key], replaying, candidates, created)
 				if err != nil {
 					return false, err
 				}
@@ -291,7 +296,7 @@ func (s postgresStore) write(ctx context.Context, change func(*gorm.DB) (bool, e
 	})
 }
 
-func applyImport(tx *gorm.DB, source, object string, entry incoming, target string, replaying bool, candidates map[string]struct{}) (bool, error) {
+func applyImport(tx *gorm.DB, source, object string, entry incoming, target string, replaying bool, candidates map[string]struct{}, created ...func(*gorm.DB, activity) error) (bool, error) {
 	item := entry.Item
 	var link relaySourceRow
 	err := tx.Select("activity_id", "source", "source_id", "original_id").
@@ -344,7 +349,7 @@ func applyImport(tx *gorm.DB, source, object string, entry incoming, target stri
 		}
 		item.ID = target
 	} else {
-		changed, err = upsertActivity(tx, item)
+		changed, err = upsertActivity(tx, item, created...)
 		if err != nil {
 			return false, err
 		}
@@ -462,7 +467,7 @@ func refreshImportMetadata(tx *gorm.DB, link relaySourceRow, item activity, obje
 	return changed, err
 }
 
-func upsertActivity(tx *gorm.DB, item activity) (bool, error) {
+func upsertActivity(tx *gorm.DB, item activity, created ...func(*gorm.DB, activity) error) (bool, error) {
 	var existing relayActivityRow
 	current := map[string]activity{}
 	err := tx.Select("data", "kind", "kind_override", "distance", "minutes", "run_distance", "run_seconds", "deleted", "hidden").
@@ -477,6 +482,7 @@ func upsertActivity(tx *gorm.DB, item activity) (bool, error) {
 	} else if !errors.Is(err, gorm.ErrRecordNotFound) {
 		return false, err
 	}
+	isNew := errors.Is(err, gorm.ErrRecordNotFound)
 	updates, changed := changedActivities(current, []activity{item})
 	if len(updates) == 0 {
 		return false, nil
@@ -502,6 +508,9 @@ func upsertActivity(tx *gorm.DB, item activity) (bool, error) {
 		Columns:   []clause.Column{{Name: "id"}},
 		DoUpdates: clause.AssignmentColumns([]string{"data", "started", "kind", "distance", "minutes", "run_distance", "run_seconds"}),
 	}).Create(&row).Error
+	if err == nil && isNew && len(created) != 0 && created[0] != nil {
+		err = created[0](tx, item)
+	}
 	return changed && !existing.Deleted && !existing.Hidden, err
 }
 

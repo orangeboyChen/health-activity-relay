@@ -122,6 +122,14 @@ linked exports the owning source is preferred. Pass `source` to choose a linked
 alternative. A workout can still be found by search if its archive is unavailable.
 The client can use these measurements to compute training metrics.
 
+### Notify ChatGPT when a workout is saved
+
+Managed Relay can advertise the optional `workout.created` [MCP event](https://developers.openai.com/plugins/build/mcp-events) on the same OAuth-protected Streamable HTTP endpoint as the Workout tools. Enable it with `MCP_EVENTS_CALLBACK_HOST` set to the **exact hostname** of the ChatGPT webhook receiver for your environment (no scheme, port, wildcard, or path). Leave it unset until that hostname has been confirmed. Anonymous MCP and standalone filesystem mode cannot serve subscriptions.
+
+After enabling the feature in a test deployment, rescan the Workout plugin and request a subscription in ChatGPT. Omit the `kinds` filter to receive every supported workout type, or pass a list such as `["run", "strength"]`. The payload carries only `activity_id` and `kind`; use `get_activity` or `get_activity_series` for details. GPS remains opt-in. Use a synthetic workout first and confirm that ChatGPT both wakes and reads it before enabling real activity notifications.
+
+A newly inserted workout must have started in the past 48 hours (with up to 10 minutes of clock skew); archival backfills, duplicate uploads, and changes to existing records do not notify. Delivery is queued in the same PostgreSQL transaction as the import, requires an active OAuth grant, and retries transient failures without changing event IDs. The event does not offer replay; delivery can occur more than once, so consumers should deduplicate by event ID. The scheduled upload from Health Auto Export still determines when Relay first sees the workout. PostgreSQL holds callback signing secrets; protect database access and backups accordingly.
+
 ## Configure Health Auto Export
 
 1. Create a **REST API** automation with the URL `https://your-relay.example/ingest`.

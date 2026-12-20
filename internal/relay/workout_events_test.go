@@ -153,7 +153,7 @@ func TestManagedWorkoutEventLifecycle(t *testing.T) {
 	var attempts []string
 	verifyCount := 0
 	failNext := true
-	e := workoutEvents{db: db, binding: "test-binding", host: "events.example.com", logger: slog.Default(), client: &http.Client{Transport: workoutRoundTrip(func(r *http.Request) (*http.Response, error) {
+	e := workoutEvents{db: db, binding: "test-binding", logger: slog.Default(), client: &http.Client{Transport: workoutRoundTrip(func(r *http.Request) (*http.Response, error) {
 		raw, _ := io.ReadAll(r.Body)
 		var fields map[string]json.RawMessage
 		if err := json.Unmarshal(raw, &fields); err != nil {
@@ -337,84 +337,45 @@ func TestWorkoutSubscriptionRejectsInvalidParameters(t *testing.T) {
 	}
 }
 
-func TestWorkoutEventDiscoveryRecordsOnlyHostname(t *testing.T) {
-	var logs bytes.Buffer
-	e := workoutEvents{binding: "test-binding", discovery: true, logger: slog.New(slog.NewTextHandler(&logs, nil))}
-	handler := eventTestHandler(e)
-	found := exerciseEventRPC(t, handler, "events/list", "{}", true)
-	if !strings.Contains(string(found["result"]), workoutCreated) {
-		t.Fatal("discovery does not advertise workouts")
+func TestWorkoutEventsCallbackHostIsOptional(t *testing.T) {
+	e := workoutEvents{}
+	for _, target := range []string{"https://first.example/hook", "https://different.example/events?t=opaque"} {
+		if !e.allowedCallback(target) {
+			t.Fatalf("well-formed callback rejected without an allowlist: %s", target)
+		}
 	}
-	result := exerciseEventRPC(t, handler, "events/subscribe", `{"name":"workout.created","delivery":{"mode":"webhook","url":"https://events.example.com/private-path?token=private-query","secret":"private-signing-key"}}`, true)
-	if !strings.Contains(string(result["error"]), "discovery only") || result["result"] != nil {
-		t.Fatalf("unexpected discovery response: %s", result)
+	for _, target := range []string{"http://first.example/hook", "https://first.example:8443/hook", "https://localhost/hook", "https://192.168.1.1/hook", "https://first..example/hook", "https://-bad.example/hook", "https://first.example:/hook", "https://first.example/hook#fragment"} {
+		if e.allowedCallback(target) {
+			t.Fatalf("invalid callback URL accepted: %s", target)
+		}
 	}
-	if output := logs.String(); !strings.Contains(output, "hostname=events.example.com") || strings.Contains(output, "private-") {
-		t.Fatalf("invalid discovery log: %s", output)
-	}
-	logs.Reset()
-	exerciseEventRPC(t, handler, "events/subscribe", `{"name":"workout.created","delivery":{"mode":"webhook","url":"http://events.example.com/rejected"}}`, true)
-	exerciseEventRPC(t, handler, "events/unsubscribe", `{"name":"workout.created","delivery":{"url":"https://events.example.com/rejected"}}`, true)
-	if logs.Len() != 0 {
-		t.Fatalf("unexpected discovery log: %s", logs.String())
+	e.host = "first.example"
+	if !e.allowedCallback("https://First.Example/hook") || e.allowedCallback("https://different.example/hook") {
+		t.Fatal("optional hostname restriction not enforced")
 	}
 }
 
-func TestWorkoutEventDiscoveryRequiresManagedOAuth(t *testing.T) {
-	env := map[string]string{"MCP_EVENTS_DISCOVERY": "true"}
+func TestWorkoutEventsEnablementStillRequiresManagedOAuth(t *testing.T) {
+	env := map[string]string{"MCP_EVENTS_ENABLED": "true"}
 	read := func(key string) string { return env[key] }
 	if _, err := ManagementFromEnv(read); err == nil || !strings.Contains(err.Error(), "DATABASE_URL") {
-		t.Fatalf("discovery accepted standalone mode: %v", err)
+		t.Fatalf("events accepted standalone mode: %v", err)
 	}
 	config := testConfig(t)
 	env["DATABASE_URL"] = "unused"
 	env["ADMIN_ORIGIN"] = adminOrigin
 	management, err := ManagementFromEnv(read)
-	if err != nil || !management.WorkoutEventsDiscovery {
-		t.Fatalf("discovery flag not loaded: %v", err)
+	if err != nil || !management.WorkoutEventsEnabled || management.WorkoutEventsHost != "" {
+		t.Fatalf("events flag not loaded: %v", err)
 	}
-	if _, _, err := newManaged(t.Context(), config, management, slog.Default(), false); err == nil || !strings.Contains(err.Error(), "MCP_EVENTS_DISCOVERY") {
-		t.Fatalf("discovery accepted anonymous mode: %v", err)
+	if _, _, err := newManaged(t.Context(), config, management, slog.Default(), false); err == nil || !strings.Contains(err.Error(), "events require OAuth") {
+		t.Fatalf("events accepted anonymous mode: %v", err)
 	}
-	fixture := newOAuthFixture(t)
-	management.MCP = fixture.config
-	management.WorkoutEventsHost = "events.example.com"
-	if _, _, err := newManaged(t.Context(), config, management, slog.Default(), false); err == nil || !strings.Contains(err.Error(), "unset MCP_EVENTS_CALLBACK_HOST") {
-		t.Fatalf("discovery accepted conflicting enablement: %v", err)
-	}
-}
-
-func TestManagedWorkoutEventDiscoveryKeepsSubscriptionsEmpty(t *testing.T) {
-	config, management, _ := managedForTest(t)
 	fixture := newOAuthFixture(t)
 	management.MCP = fixture.config
 	management.MCPPublicOrigin = publicMCPOrigin
-	management.WorkoutEventsDiscovery = true
-	var logs bytes.Buffer
-	handler, closeDB, err := newManaged(t.Context(), config, management, slog.New(slog.NewTextHandler(&logs, nil)), false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer closeDB()
-	access := fixture.login(handler)
-	req := httptest.NewRequest("POST", "https://relay.example/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"events/subscribe","params":{"name":"workout.created","delivery":{"mode":"webhook","url":"https://events.example.com/no-delivery","secret":"not-logged"}}}`))
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+access)
-	w := httptest.NewRecorder()
-	handler.ServeHTTP(w, req)
-	if w.Code != 200 || !strings.Contains(w.Body.String(), "discovery only") {
-		t.Fatalf("unexpected discovery response: %d %s", w.Code, w.Body.String())
-	}
-	if !strings.Contains(logs.String(), "hostname=events.example.com") || strings.Contains(logs.String(), "not-logged") || strings.Contains(logs.String(), "no-delivery") {
-		t.Fatalf("unexpected log: %s", logs.String())
-	}
-	db, closeStore, err := openPostgres(t.Context(), management.DatabaseURL)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer closeStore()
-	var count int64
-	if err := db.Model(&workoutSubscription{}).Count(&count).Error; err != nil || count != 0 {
-		t.Fatalf("unexpected subscriptions: %d %v", count, err)
+	management.WorkoutEventsHost = "https://invalid.example"
+	if _, _, err := newManaged(t.Context(), config, management, slog.Default(), false); err == nil || !strings.Contains(err.Error(), "exact HTTPS callback hostname") {
+		t.Fatalf("invalid optional host accepted: %v", err)
 	}
 }

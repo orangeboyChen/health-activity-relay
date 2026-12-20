@@ -55,12 +55,11 @@ type workoutDelivery struct {
 func (workoutDelivery) TableName() string { return "relay_workout_deliveries" }
 
 type workoutEvents struct {
-	db        *gorm.DB
-	binding   string
-	host      string
-	discovery bool
-	client    *http.Client
-	logger    *slog.Logger
+	db      *gorm.DB
+	binding string
+	host    string
+	client  *http.Client
+	logger  *slog.Logger
 }
 
 var publicIPv6 = netip.MustParsePrefix("2000::/3")
@@ -122,11 +121,20 @@ func workoutCallbackDial(lookup func(context.Context, string, string) ([]netip.A
 var callbackHostPattern = regexp.MustCompile(`^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$`)
 
 func validWorkoutCallbackHost(host string) bool {
-	return len(host) <= 253 && strings.Contains(host, ".") && callbackHostPattern.MatchString(host)
+	if len(host) > 253 || !strings.Contains(host, ".") || !callbackHostPattern.MatchString(host) || net.ParseIP(host) != nil {
+		return false
+	}
+	for part := range strings.SplitSeq(host, ".") {
+		if len(part) == 0 || len(part) > 63 || part[0] == '-' || part[len(part)-1] == '-' {
+			return false
+		}
+	}
+	return true
 }
 func (e workoutEvents) allowedCallback(raw string) bool {
 	u, err := url.Parse(raw)
-	return err == nil && len(raw) <= 2048 && u.Scheme == "https" && strings.EqualFold(u.Host, e.host) &&
+	return err == nil && len(raw) <= 2048 && u.Scheme == "https" && validWorkoutCallbackHost(u.Hostname()) && u.Port() == "" && u.Host == u.Hostname() &&
+		(e.host == "" || strings.EqualFold(u.Hostname(), e.host)) &&
 		u.User == nil && u.Fragment == "" && u.Path != "" && !strings.Contains(raw, "#")
 }
 
@@ -250,19 +258,7 @@ func (e workoutEvents) request(ctx context.Context, grant, method string, raw js
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.DisallowUnknownFields()
 	unsubscribe := method == "events/unsubscribe"
-	if decoder.Decode(&p) != nil || !p.canonical(unsubscribe) {
-		return nil, -32602, "Invalid workout event parameters"
-	}
-	if e.discovery {
-		if !unsubscribe {
-			u, err := url.Parse(p.Delivery.URL)
-			if err == nil && len(p.Delivery.URL) <= 2048 && u.Scheme == "https" && u.User == nil && u.Port() == "" && validWorkoutCallbackHost(u.Hostname()) {
-				e.logger.InfoContext(ctx, "MCP workout callback observed", "hostname", strings.ToLower(u.Hostname()))
-			}
-		}
-		return nil, -32602, "Callback discovery only; no subscription was created"
-	}
-	if !e.allowedCallback(p.Delivery.URL) {
+	if decoder.Decode(&p) != nil || !p.canonical(unsubscribe) || !e.allowedCallback(p.Delivery.URL) {
 		return nil, -32602, "Invalid workout event parameters or callback"
 	}
 	kinds := strings.Join(p.Arguments.Kinds, ",")

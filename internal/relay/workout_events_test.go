@@ -359,3 +359,62 @@ func TestWorkoutEventDiscoveryRecordsOnlyHostname(t *testing.T) {
 		t.Fatalf("unexpected discovery log: %s", logs.String())
 	}
 }
+
+func TestWorkoutEventDiscoveryRequiresManagedOAuth(t *testing.T) {
+	env := map[string]string{"MCP_EVENTS_DISCOVERY": "true"}
+	read := func(key string) string { return env[key] }
+	if _, err := ManagementFromEnv(read); err == nil || !strings.Contains(err.Error(), "DATABASE_URL") {
+		t.Fatalf("discovery accepted standalone mode: %v", err)
+	}
+	config := testConfig(t)
+	env["DATABASE_URL"] = "unused"
+	env["ADMIN_ORIGIN"] = adminOrigin
+	management, err := ManagementFromEnv(read)
+	if err != nil || !management.WorkoutEventsDiscovery {
+		t.Fatalf("discovery flag not loaded: %v", err)
+	}
+	if _, _, err := newManaged(t.Context(), config, management, slog.Default(), false); err == nil || !strings.Contains(err.Error(), "MCP_EVENTS_DISCOVERY") {
+		t.Fatalf("discovery accepted anonymous mode: %v", err)
+	}
+	fixture := newOAuthFixture(t)
+	management.MCP = fixture.config
+	management.WorkoutEventsHost = "events.example.com"
+	if _, _, err := newManaged(t.Context(), config, management, slog.Default(), false); err == nil || !strings.Contains(err.Error(), "unset MCP_EVENTS_CALLBACK_HOST") {
+		t.Fatalf("discovery accepted conflicting enablement: %v", err)
+	}
+}
+
+func TestManagedWorkoutEventDiscoveryKeepsSubscriptionsEmpty(t *testing.T) {
+	config, management, _ := managedForTest(t)
+	fixture := newOAuthFixture(t)
+	management.MCP = fixture.config
+	management.MCPPublicOrigin = publicMCPOrigin
+	management.WorkoutEventsDiscovery = true
+	var logs bytes.Buffer
+	handler, closeDB, err := newManaged(t.Context(), config, management, slog.New(slog.NewTextHandler(&logs, nil)), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeDB()
+	access := fixture.login(handler)
+	req := httptest.NewRequest("POST", "https://relay.example/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"events/subscribe","params":{"name":"workout.created","delivery":{"mode":"webhook","url":"https://events.example.com/no-delivery","secret":"not-logged"}}}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+access)
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+	if w.Code != 200 || !strings.Contains(w.Body.String(), "discovery only") {
+		t.Fatalf("unexpected discovery response: %d %s", w.Code, w.Body.String())
+	}
+	if !strings.Contains(logs.String(), "hostname=events.example.com") || strings.Contains(logs.String(), "not-logged") || strings.Contains(logs.String(), "no-delivery") {
+		t.Fatalf("unexpected log: %s", logs.String())
+	}
+	db, closeStore, err := openPostgres(t.Context(), management.DatabaseURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeStore()
+	var count int64
+	if err := db.Model(&workoutSubscription{}).Count(&count).Error; err != nil || count != 0 {
+		t.Fatalf("unexpected subscriptions: %d %v", count, err)
+	}
+}

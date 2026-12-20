@@ -179,7 +179,7 @@ func TestManagedWorkoutEventLifecycle(t *testing.T) {
 	secret := "whsec_" + base64.StdEncoding.EncodeToString(make([]byte, 32))
 	send := func(method, kinds, path string) map[string]json.RawMessage {
 		t.Helper()
-		return exerciseEventRPC(t, handler, method, fmt.Sprintf(`{"name":"workout.created","arguments":%s,"delivery":{"mode":"webhook","url":"https://events.example.com/%s","secret":%q}}`, kinds, path, secret), true)
+		return exerciseEventRPC(t, handler, method, fmt.Sprintf(`{"name":"workout.created","arguments":%s,"maxAgeMs":0,"delivery":{"mode":"webhook","url":"https://events.example.com/%s","secret":%q}}`, kinds, path, secret), true)
 	}
 	for i := 0; i < 2; i++ {
 		if res := send("events/subscribe", "{}", "all"); res["result"] == nil {
@@ -226,8 +226,11 @@ func TestManagedWorkoutEventLifecycle(t *testing.T) {
 	if len(attempts) != 2 || attempts[0] != attempts[1] || len(sent) != 1 || sent[0] != `{"activity_id":"synthetic-strength","kind":"strength"}` {
 		t.Fatalf("incorrect sends: %v %v", attempts, sent)
 	}
-	if res := send("events/unsubscribe", "{}", "all"); res["result"] == nil {
-		t.Fatalf("unsubscribe: %s", res)
+	for i := 0; i < 2; i++ {
+		res := exerciseEventRPC(t, handler, "events/unsubscribe", `{"name":"workout.created","arguments":{},"delivery":{"url":"https://events.example.com/all"}}`, true)
+		if res["result"] == nil {
+			t.Fatalf("unsubscribe: %s", res)
+		}
 	}
 	ingest("unsubscribed-strength", "Traditional Strength Training", now.Add(-time.Minute))
 	deliver(false)
@@ -311,6 +314,7 @@ func TestWorkoutSubscriptionRejectsInvalidParameters(t *testing.T) {
 		`{"name":"workout.created","arguments":{"kinds":[""]},"delivery":{"mode":"webhook","url":"https://events.example.com/a"}}`,
 		`{"name":"workout.created","arguments":{"kinds":["UPPER"]},"delivery":{"mode":"webhook","url":"https://events.example.com/a"}}`,
 		`{"name":"workout.created","delivery":{"mode":"poll","url":"https://events.example.com/a"}}`,
+		`{"name":"workout.created","delivery":{"url":"https://events.example.com/a"}}`,
 		`{"name":"workout.created","cursor":"not-implemented","delivery":{"mode":"webhook","url":"https://events.example.com/a"}}`,
 		`{"name":"workout.created","delivery":{"mode":"webhook","url":"https://events.example.com/a","secret":"invalid"}}`,
 	} {

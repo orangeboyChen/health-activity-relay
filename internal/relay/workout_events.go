@@ -134,11 +134,13 @@ type workoutEventParams struct {
 	Arguments struct{ Kinds []string }
 	Delivery  struct{ Mode, URL, Secret string }
 	TTL       *int64 `json:"ttlMs"`
+	MaxAge    *int64 `json:"maxAgeMs"` // Accepted but unused: workout.created does not support replay.
 	Cursor    *string
 }
 
-func (p *workoutEventParams) canonical() bool {
-	if p.Name != workoutCreated || p.Delivery.Mode != "webhook" || len(p.Arguments.Kinds) > 64 || p.Cursor != nil {
+func (p *workoutEventParams) canonical(unsubscribe bool) bool {
+	validMode := p.Delivery.Mode == "webhook" || (unsubscribe && p.Delivery.Mode == "")
+	if p.Name != workoutCreated || !validMode || len(p.Arguments.Kinds) > 64 || p.Cursor != nil {
 		return false
 	}
 	for _, kind := range p.Arguments.Kinds {
@@ -246,13 +248,14 @@ func (e workoutEvents) request(ctx context.Context, grant, method string, raw js
 	var p workoutEventParams
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.DisallowUnknownFields()
-	if decoder.Decode(&p) != nil || !p.canonical() || !e.allowedCallback(p.Delivery.URL) {
+	unsubscribe := method == "events/unsubscribe"
+	if decoder.Decode(&p) != nil || !p.canonical(unsubscribe) || !e.allowedCallback(p.Delivery.URL) {
 		return nil, -32602, "Invalid workout event parameters or callback"
 	}
 	kinds := strings.Join(p.Arguments.Kinds, ",")
 	sum := sha256.Sum256([]byte(strings.Join([]string{grant, workoutCreated, p.Delivery.URL, kinds}, "\x00")))
 	id := "sub_" + hex.EncodeToString(sum[:])
-	if method == "events/unsubscribe" {
+	if unsubscribe {
 		if e.db.WithContext(ctx).Delete(&workoutSubscription{ID: id}).Error != nil {
 			return nil, -32603, "Subscription storage unavailable"
 		}

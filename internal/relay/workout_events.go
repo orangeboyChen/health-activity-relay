@@ -341,10 +341,23 @@ func (e workoutEvents) enqueue(tx *gorm.DB, item activity) error {
 	return nil
 }
 
+func (e workoutEvents) pruneSubscriptions(ctx context.Context, now time.Time) error {
+	return e.db.WithContext(ctx).Where("expires <= ? OR NOT EXISTS (SELECT 1 FROM relay_mcp_grants g WHERE g.hash = relay_workout_subscriptions.grant_hash AND g.binding = relay_workout_subscriptions.binding AND g.kind = 'active' AND g.expires_at > ?)", now, now).
+		Delete(&workoutSubscription{}).Error
+}
+
 func (e workoutEvents) run(ctx context.Context) {
+	var pruneAfter time.Time
 	ticker := time.NewTicker(5 * time.Second)
 	defer ticker.Stop()
 	for ctx.Err() == nil {
+		if now := time.Now(); !now.Before(pruneAfter) {
+			pruneAfter = now.Add(time.Hour)
+			if err := e.pruneSubscriptions(ctx, now); err != nil && ctx.Err() == nil {
+				pruneAfter = now.Add(time.Minute)
+				e.logger.Warn("expired workout subscriptions cleanup will retry")
+			}
+		}
 		worked, err := e.deliver(ctx)
 		if err != nil && ctx.Err() == nil {
 			e.logger.Warn("workout event queue will retry")

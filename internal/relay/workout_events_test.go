@@ -1,6 +1,7 @@
 package relay
 
 import (
+	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
@@ -113,9 +114,21 @@ func TestWorkoutEventSignedTransport(t *testing.T) {
 	}
 }
 
-type workoutTestArchive struct{ objectArchive }
+type workoutTestArchive struct {
+	objectArchive
+	files map[string][]byte
+}
 
-func (workoutTestArchive) put(context.Context, string, []byte) error { return nil }
+func (a workoutTestArchive) put(_ context.Context, key string, content []byte) error {
+	a.files[key] = bytes.Clone(content)
+	return nil
+}
+func (a workoutTestArchive) get(_ context.Context, key string) (io.ReadCloser, error) {
+	if raw, ok := a.files[key]; ok {
+		return io.NopCloser(bytes.NewReader(raw)), nil
+	}
+	return nil, fmt.Errorf("synthetic archive missing")
+}
 
 func TestManagedWorkoutEventLifecycle(t *testing.T) {
 	db, closeDB, err := openPostgres(t.Context(), databaseForTest(t))
@@ -169,7 +182,7 @@ func TestManagedWorkoutEventLifecycle(t *testing.T) {
 	if verifyCount != 2 {
 		t.Fatalf("duplicate verification %d", verifyCount)
 	}
-	store := postgresStore{db: db, archive: workoutTestArchive{}, events: &e}
+	store := postgresStore{db: db, archive: workoutTestArchive{files: make(map[string][]byte)}, events: &e}
 	ingest := func(id, name string, stamp time.Time) {
 		t.Helper()
 		upload := fmt.Sprintf(`{"data":{"workouts":[{"id":%q,"name":%q,"start":%q,"duration":1200,"distance":{"qty":3,"units":"km"}}]}}`, id, name, stamp.UTC().Format(time.RFC3339))
@@ -181,6 +194,10 @@ func TestManagedWorkoutEventLifecycle(t *testing.T) {
 	ingest("synthetic-strength", "Traditional Strength Training", now)
 	ingest("synthetic-strength", "Traditional Strength Training", now)
 	ingest("old", "Traditional Strength Training", now.Add(-72*time.Hour))
+	workout, err := (trainingMCPStore{store, 1 << 20, 1 << 20}).GetActivity(t.Context(), trainingmcp.ActivityInput{ActivityID: "synthetic-strength"})
+	if err != nil || workout.Kind != "strength" {
+		t.Fatalf("cannot read saved workout: %+v %v", workout, err)
+	}
 	// Simulates a restarted worker using the same database; retries retain IDs.
 	restarted := e
 	deliver := func(want bool) {
@@ -214,4 +231,11 @@ func TestManagedWorkoutEventLifecycle(t *testing.T) {
 	}
 	ingest("revoked-run", "Running", now.Add(-3*time.Minute))
 	deliver(false)
+	if err := e.pruneSubscriptions(t.Context(), now); err != nil {
+		t.Fatal(err)
+	}
+	var left int64
+	if err := db.Model(&workoutSubscription{}).Count(&left).Error; err != nil || left != 0 {
+		t.Fatalf("revoked subscription retained: %d %v", left, err)
+	}
 }

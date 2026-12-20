@@ -153,7 +153,7 @@ func TestManagedWorkoutEventLifecycle(t *testing.T) {
 	var attempts []string
 	verifyCount := 0
 	failNext := true
-	e := workoutEvents{db: db, binding: "test-binding", host: "events.example.com", logger: slog.Default(), client: &http.Client{Transport: workoutRoundTrip(func(r *http.Request) (*http.Response, error) {
+	e := workoutEvents{db: db, binding: "test-binding", logger: slog.Default(), client: &http.Client{Transport: workoutRoundTrip(func(r *http.Request) (*http.Response, error) {
 		raw, _ := io.ReadAll(r.Body)
 		var fields map[string]json.RawMessage
 		if err := json.Unmarshal(raw, &fields); err != nil {
@@ -334,5 +334,48 @@ func TestWorkoutSubscriptionRejectsInvalidParameters(t *testing.T) {
 	bad.Secret = make([]byte, 32)
 	if status, _ := e.post(t.Context(), bad, "synthetic", nil, false); status != 0 {
 		t.Fatalf("transport error acknowledged: %d", status)
+	}
+}
+
+func TestWorkoutEventsCallbackHostIsOptional(t *testing.T) {
+	e := workoutEvents{}
+	for _, target := range []string{"https://first.example/hook", "https://different.example/events?t=opaque"} {
+		if !e.allowedCallback(target) {
+			t.Fatalf("well-formed callback rejected without an allowlist: %s", target)
+		}
+	}
+	for _, target := range []string{"http://first.example/hook", "https://first.example:8443/hook", "https://localhost/hook", "https://192.168.1.1/hook", "https://first..example/hook", "https://-bad.example/hook", "https://first.example:/hook", "https://first.example/hook#fragment"} {
+		if e.allowedCallback(target) {
+			t.Fatalf("invalid callback URL accepted: %s", target)
+		}
+	}
+	e.host = "first.example"
+	if !e.allowedCallback("https://First.Example/hook") || e.allowedCallback("https://different.example/hook") {
+		t.Fatal("optional hostname restriction not enforced")
+	}
+}
+
+func TestWorkoutEventsEnablementStillRequiresManagedOAuth(t *testing.T) {
+	env := map[string]string{"MCP_EVENTS_ENABLED": "true"}
+	read := func(key string) string { return env[key] }
+	if _, err := ManagementFromEnv(read); err == nil || !strings.Contains(err.Error(), "DATABASE_URL") {
+		t.Fatalf("events accepted standalone mode: %v", err)
+	}
+	config := testConfig(t)
+	env["DATABASE_URL"] = "unused"
+	env["ADMIN_ORIGIN"] = adminOrigin
+	management, err := ManagementFromEnv(read)
+	if err != nil || !management.WorkoutEventsEnabled || management.WorkoutEventsHost != "" {
+		t.Fatalf("events flag not loaded: %v", err)
+	}
+	if _, _, err := newManaged(t.Context(), config, management, slog.Default(), false); err == nil || !strings.Contains(err.Error(), "events require OAuth") {
+		t.Fatalf("events accepted anonymous mode: %v", err)
+	}
+	fixture := newOAuthFixture(t)
+	management.MCP = fixture.config
+	management.MCPPublicOrigin = publicMCPOrigin
+	management.WorkoutEventsHost = "https://invalid.example"
+	if _, _, err := newManaged(t.Context(), config, management, slog.Default(), false); err == nil || !strings.Contains(err.Error(), "exact HTTPS callback hostname") {
+		t.Fatalf("invalid optional host accepted: %v", err)
 	}
 }

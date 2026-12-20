@@ -121,11 +121,20 @@ func workoutCallbackDial(lookup func(context.Context, string, string) ([]netip.A
 var callbackHostPattern = regexp.MustCompile(`^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$`)
 
 func validWorkoutCallbackHost(host string) bool {
-	return len(host) <= 253 && strings.Contains(host, ".") && callbackHostPattern.MatchString(host)
+	if len(host) > 253 || !strings.Contains(host, ".") || !callbackHostPattern.MatchString(host) || net.ParseIP(host) != nil {
+		return false
+	}
+	for part := range strings.SplitSeq(host, ".") {
+		if len(part) == 0 || len(part) > 63 || part[0] == '-' || part[len(part)-1] == '-' {
+			return false
+		}
+	}
+	return true
 }
 func (e workoutEvents) allowedCallback(raw string) bool {
 	u, err := url.Parse(raw)
-	return err == nil && len(raw) <= 2048 && u.Scheme == "https" && strings.EqualFold(u.Host, e.host) &&
+	return err == nil && len(raw) <= 2048 && u.Scheme == "https" && validWorkoutCallbackHost(u.Hostname()) && u.Port() == "" && u.Host == u.Hostname() &&
+		(e.host == "" || strings.EqualFold(u.Hostname(), e.host)) &&
 		u.User == nil && u.Fragment == "" && u.Path != "" && !strings.Contains(raw, "#")
 }
 

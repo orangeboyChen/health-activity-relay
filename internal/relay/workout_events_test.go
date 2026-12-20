@@ -7,9 +7,11 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -245,5 +247,88 @@ func TestManagedWorkoutEventLifecycle(t *testing.T) {
 	var left int64
 	if err := db.Model(&workoutSubscription{}).Count(&left).Error; err != nil || left != 0 {
 		t.Fatalf("revoked subscription retained: %d %v", left, err)
+	}
+}
+
+func TestWorkoutCallbackDialPinsTheValidatedAddress(t *testing.T) {
+	var resolutions int
+	var dialed []string
+	ip1 := netip.MustParseAddr("1.1.1.1")
+	ip2 := netip.MustParseAddr("2606:4700:4700::1111")
+	private := netip.MustParseAddr("10.0.1.2")
+	a, b := net.Pipe()
+	defer a.Close()
+	defer b.Close()
+	dial := workoutCallbackDial(func(_ context.Context, network, host string) ([]netip.Addr, error) {
+		resolutions++
+		if network != "ip" {
+			t.Fatalf("unexpected resolver network %s", network)
+		}
+		switch host {
+		case "mixed.example":
+			return []netip.Addr{ip1, private}, nil
+		case "public.example":
+			return []netip.Addr{ip1, ip2}, nil
+		case "unreachable.example":
+			return []netip.Addr{ip1}, nil
+		default:
+			return nil, errors.New("DNS failure")
+		}
+	}, func(_ context.Context, network, address string) (net.Conn, error) {
+		if network != "tcp" {
+			t.Fatalf("unexpected transport %s", network)
+		}
+		dialed = append(dialed, address)
+		if address == "[2606:4700:4700::1111]:443" {
+			return a, nil
+		}
+		return nil, errors.New("connection failed")
+	})
+	for _, address := range []string{"invalid", "mixed.example:443", "missing.example:443"} {
+		if conn, err := dial(t.Context(), "tcp", address); err == nil || conn != nil {
+			t.Fatalf("unexpected dial to %s", address)
+		}
+	}
+	if resolutions != 2 || len(dialed) != 0 {
+		t.Fatalf("unsafe attempt: %d %v", resolutions, dialed)
+	}
+	if conn, err := dial(t.Context(), "tcp", "public.example:443"); err != nil || conn != a || strings.Join(dialed, ",") != "1.1.1.1:443,[2606:4700:4700::1111]:443" {
+		t.Fatalf("did not pin known address: %v %v", dialed, err)
+	}
+	if _, err := dial(t.Context(), "tcp", "unreachable.example:443"); err == nil {
+		t.Fatal("unreachable destination returned success")
+	}
+	req := httptest.NewRequest("GET", "https://events.example.com", nil)
+	if err := workoutWebhookClient().CheckRedirect(req, nil); !errors.Is(err, http.ErrUseLastResponse) {
+		t.Fatal("redirects must not be followed")
+	}
+}
+
+func TestWorkoutSubscriptionRejectsInvalidParameters(t *testing.T) {
+	e := workoutEvents{binding: "test-binding", host: "events.example.com"}
+	for _, args := range []string{
+		`{"name":"unknown","delivery":{"mode":"webhook","url":"https://events.example.com/a"}}`,
+		`{"name":"workout.created","arguments":{"kinds":[""]},"delivery":{"mode":"webhook","url":"https://events.example.com/a"}}`,
+		`{"name":"workout.created","arguments":{"kinds":["UPPER"]},"delivery":{"mode":"webhook","url":"https://events.example.com/a"}}`,
+		`{"name":"workout.created","delivery":{"mode":"poll","url":"https://events.example.com/a"}}`,
+		`{"name":"workout.created","cursor":"not-implemented","delivery":{"mode":"webhook","url":"https://events.example.com/a"}}`,
+		`{"name":"workout.created","delivery":{"mode":"webhook","url":"https://events.example.com/a","secret":"invalid"}}`,
+	} {
+		if _, code, _ := e.request(t.Context(), "synthetic-grant", "events/subscribe", json.RawMessage(args)); code != -32602 {
+			t.Fatalf("got %d, want invalid parameters", code)
+		}
+	}
+	if _, code, _ := e.request(t.Context(), "", "events/list", nil); code != -32603 {
+		t.Fatal("unauthenticated event accepted")
+	}
+	bad := workoutSubscription{URL: "https://not-allowlisted.example/test"}
+	if status, _ := e.post(t.Context(), bad, "synthetic", nil, false); status != 403 {
+		t.Fatalf("callback bypassed allowlist: %d", status)
+	}
+	e.client = &http.Client{Transport: workoutRoundTrip(func(*http.Request) (*http.Response, error) { return nil, errors.New("offline") })}
+	bad.URL = "https://events.example.com/a"
+	bad.Secret = make([]byte, 32)
+	if status, _ := e.post(t.Context(), bad, "synthetic", nil, false); status != 0 {
+		t.Fatalf("transport error acknowledged: %d", status)
 	}
 }

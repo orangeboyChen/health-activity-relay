@@ -336,3 +336,26 @@ func TestWorkoutSubscriptionRejectsInvalidParameters(t *testing.T) {
 		t.Fatalf("transport error acknowledged: %d", status)
 	}
 }
+
+func TestWorkoutEventDiscoveryRecordsOnlyHostname(t *testing.T) {
+	var logs bytes.Buffer
+	e := workoutEvents{binding: "test-binding", discovery: true, logger: slog.New(slog.NewTextHandler(&logs, nil))}
+	handler := eventTestHandler(e)
+	found := exerciseEventRPC(t, handler, "events/list", "{}", true)
+	if !strings.Contains(string(found["result"]), workoutCreated) {
+		t.Fatal("discovery does not advertise workouts")
+	}
+	result := exerciseEventRPC(t, handler, "events/subscribe", `{"name":"workout.created","delivery":{"mode":"webhook","url":"https://events.example.com/private-path?token=private-query","secret":"private-signing-key"}}`, true)
+	if !strings.Contains(string(result["error"]), "discovery only") || result["result"] != nil {
+		t.Fatalf("unexpected discovery response: %s", result)
+	}
+	if output := logs.String(); !strings.Contains(output, "hostname=events.example.com") || strings.Contains(output, "private-") {
+		t.Fatalf("invalid discovery log: %s", output)
+	}
+	logs.Reset()
+	exerciseEventRPC(t, handler, "events/subscribe", `{"name":"workout.created","delivery":{"mode":"webhook","url":"http://events.example.com/rejected"}}`, true)
+	exerciseEventRPC(t, handler, "events/unsubscribe", `{"name":"workout.created","delivery":{"url":"https://events.example.com/rejected"}}`, true)
+	if logs.Len() != 0 {
+		t.Fatalf("unexpected discovery log: %s", logs.String())
+	}
+}

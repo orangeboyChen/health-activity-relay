@@ -55,11 +55,12 @@ type workoutDelivery struct {
 func (workoutDelivery) TableName() string { return "relay_workout_deliveries" }
 
 type workoutEvents struct {
-	db      *gorm.DB
-	binding string
-	host    string
-	client  *http.Client
-	logger  *slog.Logger
+	db        *gorm.DB
+	binding   string
+	host      string
+	discovery bool
+	client    *http.Client
+	logger    *slog.Logger
 }
 
 var publicIPv6 = netip.MustParsePrefix("2000::/3")
@@ -249,7 +250,19 @@ func (e workoutEvents) request(ctx context.Context, grant, method string, raw js
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.DisallowUnknownFields()
 	unsubscribe := method == "events/unsubscribe"
-	if decoder.Decode(&p) != nil || !p.canonical(unsubscribe) || !e.allowedCallback(p.Delivery.URL) {
+	if decoder.Decode(&p) != nil || !p.canonical(unsubscribe) {
+		return nil, -32602, "Invalid workout event parameters"
+	}
+	if e.discovery {
+		if !unsubscribe {
+			u, err := url.Parse(p.Delivery.URL)
+			if err == nil && len(p.Delivery.URL) <= 2048 && u.Scheme == "https" && u.User == nil && u.Port() == "" && validWorkoutCallbackHost(u.Hostname()) {
+				e.logger.InfoContext(ctx, "MCP workout callback observed", "hostname", strings.ToLower(u.Hostname()))
+			}
+		}
+		return nil, -32602, "Callback discovery only; no subscription was created"
+	}
+	if !e.allowedCallback(p.Delivery.URL) {
 		return nil, -32602, "Invalid workout event parameters or callback"
 	}
 	kinds := strings.Join(p.Arguments.Kinds, ",")

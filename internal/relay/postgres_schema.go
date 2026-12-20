@@ -132,7 +132,7 @@ func migratePostgres(ctx context.Context, db *gorm.DB) error {
 		if err := lockRelayState(tx); err != nil {
 			return err
 		}
-		if err := tx.AutoMigrate(&relayStateRow{}, &relayActivityRow{}, &relayOriginalRow{}, &relaySourceRow{}, &relayPasskeyRow{}, &relayImportJob{}, &relayArchiveDeletion{}, &relayOriginalReplay{}, &relayBlogDeployRequest{}, &mcpoauth.Grant{}); err != nil {
+		if err := tx.AutoMigrate(&relayStateRow{}, &relayActivityRow{}, &relayOriginalRow{}, &relaySourceRow{}, &relayPasskeyRow{}, &relayImportJob{}, &relayArchiveDeletion{}, &relayOriginalReplay{}, &relayBlogDeployRequest{}, &mcpoauth.Grant{}, &workoutSubscription{}, &workoutDelivery{}); err != nil {
 			return err
 		}
 		if tx.Migrator().HasIndex(&relayActivityRow{}, "relay_activity_started") {

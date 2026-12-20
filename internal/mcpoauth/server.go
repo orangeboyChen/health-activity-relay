@@ -76,6 +76,11 @@ func (c Config) newServer(origin string, db *gorm.DB) *server {
 	}
 }
 
+// EventBinding identifies the current single-owner OAuth configuration.
+func (c Config) EventBinding(origin string) string {
+	return c.newServer(origin, nil).binding
+}
+
 func (c Config) Mount(mux *http.ServeMux, origin string, db *gorm.DB, handler http.Handler) {
 	if !c.Enabled() {
 		mux.Handle("/mcp", private(handler.ServeHTTP))
@@ -135,7 +140,7 @@ func (s *server) validParams(q url.Values) bool {
 
 func (s *server) verify(ctx context.Context, token string, _ *http.Request) (*auth.TokenInfo, error) {
 	var grant Grant
-	result := s.db.WithContext(ctx).Select("access_until").
+	result := s.db.WithContext(ctx).Select("access_until", "hash").
 		Where("kind = 'active' AND binding = ? AND access_hash = ? AND expires_at > ?", s.binding, digest(token), time.Now()).Take(&grant)
 	if errors.Is(result.Error, gorm.ErrRecordNotFound) {
 		return nil, auth.ErrInvalidToken
@@ -143,5 +148,5 @@ func (s *server) verify(ctx context.Context, token string, _ *http.Request) (*au
 	if result.Error != nil {
 		return nil, errors.New("token store unavailable")
 	}
-	return &auth.TokenInfo{Expiration: grant.AccessUntil, UserID: s.binding}, nil
+	return &auth.TokenInfo{Expiration: grant.AccessUntil, UserID: s.binding, Extra: map[string]any{"grant": grant.Hash}}, nil
 }

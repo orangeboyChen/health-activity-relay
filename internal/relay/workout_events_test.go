@@ -115,7 +115,6 @@ func TestWorkoutEventSignedTransport(t *testing.T) {
 }
 
 type workoutTestArchive struct {
-	objectArchive
 	files map[string][]byte
 }
 
@@ -128,6 +127,15 @@ func (a workoutTestArchive) get(_ context.Context, key string) (io.ReadCloser, e
 		return io.NopCloser(bytes.NewReader(raw)), nil
 	}
 	return nil, fmt.Errorf("synthetic archive missing")
+}
+
+func (a workoutTestArchive) exists(_ context.Context, key string) (bool, error) {
+	_, ok := a.files[key]
+	return ok, nil
+}
+func (a workoutTestArchive) remove(_ context.Context, key string) error {
+	delete(a.files, key)
+	return nil
 }
 
 func TestManagedWorkoutEventLifecycle(t *testing.T) {

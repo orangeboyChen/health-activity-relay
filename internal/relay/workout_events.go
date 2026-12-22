@@ -85,12 +85,42 @@ func publicCallbackIP(ip netip.Addr) bool {
 	return ip.IsGlobalUnicast() && !ip.IsPrivate() && (ip.Is4() || publicIPv6.Contains(ip)) && !slices.ContainsFunc(excludedCallbackIPs, func(p netip.Prefix) bool { return p.Contains(ip) })
 }
 
-func workoutWebhookClient() *http.Client {
+// Explicit CIDRs are additional operator-trusted destinations, including
+// synthetic addresses used by a transparent proxy. The normal public policy
+// still applies to every address that does not match a configured prefix.
+func workoutCallbackIPAllowed(ip netip.Addr, allowed []netip.Prefix) bool {
+	ip = ip.Unmap()
+	return publicCallbackIP(ip) || slices.ContainsFunc(allowed, func(p netip.Prefix) bool { return p.Contains(ip) })
+}
+
+func parseWorkoutCallbackCIDRs(raw string) ([]netip.Prefix, error) {
+	if strings.TrimSpace(raw) == "" {
+		return nil, nil
+	}
+	var prefixes []netip.Prefix
+	for _, item := range strings.Split(raw, ",") {
+		p, err := netip.ParsePrefix(strings.TrimSpace(item))
+		if err != nil {
+			return nil, fmt.Errorf("MCP_EVENTS_ALLOWED_CIDRS contains an invalid CIDR %q", strings.TrimSpace(item))
+		}
+		// Match the same unmapped IP representation used by the dialer.
+		if p.Addr().Is4In6() {
+			if p.Bits() < 96 {
+				return nil, errors.New("MCP_EVENTS_ALLOWED_CIDRS contains an ambiguous IPv4-mapped IPv6 CIDR")
+			}
+			p = netip.PrefixFrom(p.Addr().Unmap(), p.Bits()-96)
+		}
+		prefixes = append(prefixes, p.Masked())
+	}
+	return prefixes, nil
+}
+
+func workoutWebhookClient(allowed []netip.Prefix) *http.Client {
 	dialer := &net.Dialer{Timeout: 5 * time.Second}
 	transport := &http.Transport{
 		TLSHandshakeTimeout: 5 * time.Second,
 		IdleConnTimeout:     30 * time.Second,
-		DialContext:         workoutCallbackDial(net.DefaultResolver.LookupNetIP, dialer.DialContext),
+		DialContext:         workoutCallbackDial(net.DefaultResolver.LookupNetIP, dialer.DialContext, allowed),
 	}
 	return &http.Client{Transport: transport, Timeout: 10 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 }
@@ -128,7 +158,7 @@ func workoutCallbackOutcome(err error) string {
 	}
 }
 
-func workoutCallbackDial(lookup func(context.Context, string, string) ([]netip.Addr, error), dial func(context.Context, string, string) (net.Conn, error)) func(context.Context, string, string) (net.Conn, error) {
+func workoutCallbackDial(lookup func(context.Context, string, string) ([]netip.Addr, error), dial func(context.Context, string, string) (net.Conn, error), allowed []netip.Prefix) func(context.Context, string, string) (net.Conn, error) {
 	return func(ctx context.Context, network, address string) (net.Conn, error) {
 		host, port, err := net.SplitHostPort(address)
 		if err != nil {
@@ -142,7 +172,7 @@ func workoutCallbackDial(lookup func(context.Context, string, string) ([]netip.A
 			return nil, errCallbackNoAddresses
 		}
 		for _, ip := range ips {
-			if !publicCallbackIP(ip) {
+			if !workoutCallbackIPAllowed(ip, allowed) {
 				return nil, fmt.Errorf("%w: resolver returned %s", errCallbackNonPublic, ip)
 			}
 		}

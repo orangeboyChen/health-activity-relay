@@ -414,7 +414,7 @@ func TestWorkoutCallbackDialPinsTheValidatedAddress(t *testing.T) {
 			return a, nil
 		}
 		return nil, errors.New("connection failed")
-	})
+	}, nil)
 	for _, tc := range []struct{ address, outcome string }{
 		{"invalid", "transport_error"}, {"mixed.example:443", "non_public_address"}, {"missing.example:443", "dns_error"}, {"empty.example:443", "dns_no_addresses"},
 	} {
@@ -432,8 +432,70 @@ func TestWorkoutCallbackDialPinsTheValidatedAddress(t *testing.T) {
 		t.Fatal("unreachable destination returned success")
 	}
 	req := httptest.NewRequest("GET", "https://events.example.com", nil)
-	if err := workoutWebhookClient().CheckRedirect(req, nil); !errors.Is(err, http.ErrUseLastResponse) {
+	if err := workoutWebhookClient(nil).CheckRedirect(req, nil); !errors.Is(err, http.ErrUseLastResponse) {
 		t.Fatal("redirects must not be followed")
+	}
+}
+
+func TestWorkoutCallbackAllowedCIDRs(t *testing.T) {
+	allowed, err := parseWorkoutCallbackCIDRs("198.18.0.0/15, 10.99.0.0/24, fd42::/64, ::ffff:172.20.0.0/112")
+	if err != nil || len(allowed) != 4 {
+		t.Fatalf("parse CIDRs: %v %v", allowed, err)
+	}
+	for _, raw := range []string{"", "   "} {
+		if p, err := parseWorkoutCallbackCIDRs(raw); err != nil || len(p) != 0 {
+			t.Fatalf("empty config: %v %v", p, err)
+		}
+	}
+	for _, raw := range []string{"198.18.0.0/33", "not-cidr", "198.18.0.0/15,", "::ffff:198.18.0.0/80"} {
+		if _, err := parseWorkoutCallbackCIDRs(raw); err == nil {
+			t.Fatalf("invalid CIDR accepted: %s", raw)
+		}
+	}
+	for _, ip := range []string{"10.99.0.17", "fd42::abcd", "172.20.1.1", "::ffff:172.20.1.1"} {
+		addr := netip.MustParseAddr(ip)
+		if workoutCallbackIPAllowed(addr, nil) || !workoutCallbackIPAllowed(addr, allowed) {
+			t.Fatalf("explicit CIDR not respected: %s", ip)
+		}
+	}
+	fake := netip.MustParseAddr("198.18.31.93")
+	for _, ip := range []string{"198.18.0.0", "198.18.31.93", "198.19.255.255", "::ffff:198.18.31.93"} {
+		addr := netip.MustParseAddr(ip)
+		if workoutCallbackIPAllowed(addr, nil) || !workoutCallbackIPAllowed(addr, allowed) {
+			t.Fatalf("Fake-IP must require explicit opt-in: %s", ip)
+		}
+	}
+	for _, ip := range []string{"127.0.0.1", "10.0.0.1", "172.16.0.1", "192.168.1.1", "169.254.169.254", "100.64.0.1", "::1", "fc00::1", "198.51.100.1"} {
+		if workoutCallbackIPAllowed(netip.MustParseAddr(ip), allowed) {
+			t.Fatalf("unexpected private/reserved address allowed: %s", ip)
+		}
+	}
+	a, b := net.Pipe()
+	defer a.Close()
+	defer b.Close()
+	var dialed []string
+	lookup := func(_ context.Context, _, host string) ([]netip.Addr, error) {
+		if host == "mixed.example" {
+			return []netip.Addr{fake, netip.MustParseAddr("192.168.0.1")}, nil
+		}
+		return []netip.Addr{fake}, nil
+	}
+	connect := func(_ context.Context, _, address string) (net.Conn, error) {
+		dialed = append(dialed, address)
+		return a, nil
+	}
+	if _, err := workoutCallbackDial(lookup, connect, nil)(t.Context(), "tcp", "events.example:443"); !errors.Is(err, errCallbackNonPublic) || len(dialed) != 0 {
+		t.Fatalf("default accepted Fake-IP: %v %v", dialed, err)
+	}
+	dial := workoutCallbackDial(lookup, connect, allowed)
+	if _, err := dial(t.Context(), "tcp", "mixed.example:443"); !errors.Is(err, errCallbackNonPublic) || len(dialed) != 0 {
+		t.Fatalf("mixed private result accepted: %v %v", dialed, err)
+	}
+	if conn, err := dial(t.Context(), "tcp", "events.example:443"); err != nil || conn != a || len(dialed) != 1 || dialed[0] != "198.18.31.93:443" {
+		t.Fatalf("trusted Fake-IP was not dialed as returned: %v %v", dialed, err)
+	}
+	if err := workoutWebhookClient(allowed).CheckRedirect(nil, nil); !errors.Is(err, http.ErrUseLastResponse) {
+		t.Fatal("Fake-IP mode must still block redirects")
 	}
 }
 
@@ -494,8 +556,9 @@ func TestWorkoutEventsEnablementStillRequiresManagedOAuth(t *testing.T) {
 	config := testConfig(t)
 	env["DATABASE_URL"] = "unused"
 	env["ADMIN_ORIGIN"] = adminOrigin
+	env["MCP_EVENTS_ALLOWED_CIDRS"] = "198.18.0.0/15, 10.99.0.0/24"
 	management, err := ManagementFromEnv(read)
-	if err != nil || !management.WorkoutEventsEnabled || management.WorkoutEventsHost != "" {
+	if err != nil || !management.WorkoutEventsEnabled || len(management.WorkoutEventsAllowedCIDRs) != 2 || management.WorkoutEventsHost != "" {
 		t.Fatalf("events flag not loaded: %v", err)
 	}
 	if _, _, err := newManaged(t.Context(), config, management, slog.Default(), false); err == nil || !strings.Contains(err.Error(), "events require OAuth") {

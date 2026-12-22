@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -22,26 +23,27 @@ import (
 )
 
 type ManagementConfig struct {
-	DatabaseURL          string
-	Endpoint             string
-	Bucket               string
-	Region               string
-	AccessKey            string
-	SecretKey            string
-	Origin               string
-	RPID                 string
-	RPDisplayName        string
-	ActivityZone         string
-	MCP                  mcpoauth.Config
-	MCPPublicOrigin      string
-	WorkoutEventsHost    string
-	WorkoutEventsEnabled bool
-	BootstrapToken       string
-	BlogRepository       string
-	BlogToken            string
-	TCXLimit             int64
-	ImportLegacy         bool
-	OpenSetup            bool
+	DatabaseURL               string
+	Endpoint                  string
+	Bucket                    string
+	Region                    string
+	AccessKey                 string
+	SecretKey                 string
+	Origin                    string
+	RPID                      string
+	RPDisplayName             string
+	ActivityZone              string
+	MCP                       mcpoauth.Config
+	MCPPublicOrigin           string
+	WorkoutEventsHost         string
+	WorkoutEventsEnabled      bool
+	WorkoutEventsAllowedCIDRs []netip.Prefix
+	BootstrapToken            string
+	BlogRepository            string
+	BlogToken                 string
+	TCXLimit                  int64
+	ImportLegacy              bool
+	OpenSetup                 bool
 }
 
 // ManagementFromEnv supports the standalone filesystem relay when DATABASE_URL is absent.
@@ -57,6 +59,11 @@ func ManagementFromEnv(env func(string) string) (ManagementConfig, error) {
 		RPID: env("WEBAUTHN_RP_ID"), RPDisplayName: env("WEBAUTHN_RP_DISPLAY_NAME"), ActivityZone: env("ACTIVITY_TIME_ZONE"),
 		BootstrapToken: env("ADMIN_BOOTSTRAP_TOKEN"), TCXLimit: 64 * 1024 * 1024,
 		BlogRepository: env("BLOG_GITHUB_REPOSITORY"), BlogToken: env("BLOG_GITHUB_TOKEN"),
+	}
+	var err error
+	c.WorkoutEventsAllowedCIDRs, err = parseWorkoutCallbackCIDRs(env("MCP_EVENTS_ALLOWED_CIDRS"))
+	if err != nil {
+		return c, err
 	}
 	if c.DatabaseURL == "" {
 		if c.MCP.Enabled() || c.WorkoutEventsHost != "" || c.WorkoutEventsEnabled {
@@ -136,7 +143,7 @@ func newManaged(ctx context.Context, config Config, c ManagementConfig, logger *
 	}
 	var enqueue enqueueImport
 	if eventsEnabled {
-		s.events = &workoutEvents{db: db, binding: c.MCP.EventBinding(mcpOrigin), host: c.WorkoutEventsHost, client: workoutWebhookClient(), logger: logger}
+		s.events = &workoutEvents{db: db, binding: c.MCP.EventBinding(mcpOrigin), host: c.WorkoutEventsHost, client: workoutWebhookClient(c.WorkoutEventsAllowedCIDRs), logger: logger}
 	}
 	if worker {
 		queue := managedImports{store: s, objects: objects, logger: logger, wake: make(chan struct{}, 1)}

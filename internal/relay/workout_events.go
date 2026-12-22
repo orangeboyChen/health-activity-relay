@@ -6,6 +6,7 @@ import (
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -93,6 +94,39 @@ func workoutWebhookClient() *http.Client {
 	return &http.Client{Transport: transport, Timeout: 10 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 }
 
+var (
+	errCallbackDNS         = errors.New("callback DNS resolution failed")
+	errCallbackNoAddresses = errors.New("callback hostname has no addresses")
+	errCallbackNonPublic   = errors.New("callback address not public")
+	errCallbackConnection  = errors.New("callback connection failed")
+)
+
+// Keep transport causes for classification only. Never log the raw error:
+// url.Error, DNS and TLS errors can contain callback hostnames or URLs.
+func workoutCallbackOutcome(err error) string {
+	var dnsErr *net.DNSError
+	var netErr net.Error
+	var tlsErr *tls.CertificateVerificationError
+	switch {
+	case errors.Is(err, errCallbackNonPublic):
+		return "non_public_address"
+	case errors.Is(err, errCallbackNoAddresses):
+		return "dns_no_addresses"
+	case errors.Is(err, errCallbackDNS) || errors.As(err, &dnsErr):
+		return "dns_error"
+	case errors.Is(err, context.DeadlineExceeded) || errors.As(err, &netErr) && netErr.Timeout():
+		return "timeout"
+	case errors.Is(err, context.Canceled):
+		return "canceled"
+	case errors.As(err, &tlsErr):
+		return "tls_certificate_error"
+	case errors.Is(err, errCallbackConnection):
+		return "connect_error"
+	default:
+		return "transport_error"
+	}
+}
+
 func workoutCallbackDial(lookup func(context.Context, string, string) ([]netip.Addr, error), dial func(context.Context, string, string) (net.Conn, error)) func(context.Context, string, string) (net.Conn, error) {
 	return func(ctx context.Context, network, address string) (net.Conn, error) {
 		host, port, err := net.SplitHostPort(address)
@@ -101,20 +135,28 @@ func workoutCallbackDial(lookup func(context.Context, string, string) ([]netip.A
 		}
 		ips, err := lookup(ctx, "ip", host)
 		if err != nil {
-			return nil, err
+			return nil, errors.Join(errCallbackDNS, err)
+		}
+		if len(ips) == 0 {
+			return nil, errCallbackNoAddresses
 		}
 		for _, ip := range ips {
 			if !publicCallbackIP(ip) {
-				return nil, errors.New("callback address not public")
+				return nil, errCallbackNonPublic
 			}
 		}
+		var failures []error
 		for _, ip := range ips {
 			conn, err := dial(ctx, network, net.JoinHostPort(ip.String(), port))
 			if err == nil {
 				return conn, nil
 			}
+			failures = append(failures, err)
+			if ctx.Err() != nil {
+				break
+			}
 		}
-		return nil, errors.New("callback connection failed")
+		return nil, errors.Join(append([]error{errCallbackConnection}, failures...)...)
 	}
 }
 
@@ -304,8 +346,14 @@ func (e workoutEvents) request(ctx context.Context, grant, method string, raw js
 	if found != nil || !time.Now().Before(existing.Expires) || !hmac.Equal(existing.Secret, secret) {
 		challenge := rand.Text()
 		body, _ := json.Marshal(map[string]string{"type": "verification", "challenge": challenge})
-		code, ack := e.post(ctx, sub, "msg_verification_"+rand.Text(), body, true)
-		if code < 200 || code >= 300 || !hmac.Equal([]byte(challenge), []byte(ack)) {
+		start := time.Now()
+		code, ack, outcome := e.post(ctx, sub, "msg_verification_"+rand.Text(), body, true)
+		verified := code >= 200 && code < 300 && hmac.Equal([]byte(challenge), []byte(ack))
+		if outcome == "success" && !verified {
+			outcome = "challenge_mismatch"
+		}
+		e.logCallback(ctx, "verification", code, outcome, time.Since(start))
+		if !verified {
 			return nil, -32015, "Callback verification failed"
 		}
 	}
@@ -317,13 +365,21 @@ func (e workoutEvents) request(ctx context.Context, grant, method string, raw js
 	return map[string]any{"id": id, "refreshBefore": sub.Expires, "cursor": nil, "truncated": false}, 0, ""
 }
 
-func (e workoutEvents) post(ctx context.Context, sub workoutSubscription, id string, body []byte, verify bool) (int, string) {
+// Log only controlled outcome labels, HTTP status and elapsed time. Never
+// include the raw HTTP error, URL, response body, challenge or identifiers.
+func (e workoutEvents) logCallback(ctx context.Context, phase string, status int, outcome string, duration time.Duration) {
+	if e.logger != nil {
+		e.logger.InfoContext(ctx, "MCP workout event callback", "phase", phase, "http_status", status, "outcome", outcome, "duration_ms", duration.Milliseconds())
+	}
+}
+
+func (e workoutEvents) post(ctx context.Context, sub workoutSubscription, id string, body []byte, verify bool) (int, string, string) {
 	if !e.allowedCallback(sub.URL) {
-		return 403, ""
+		return 403, "", "callback_not_allowed"
 	}
 	req, err := http.NewRequestWithContext(ctx, "POST", sub.URL, bytes.NewReader(body))
 	if err != nil {
-		return 403, ""
+		return 403, "", "request_error"
 	}
 	stamp := strconv.FormatInt(time.Now().Unix(), 10)
 	mac := hmac.New(sha256.New, sub.Secret)
@@ -336,17 +392,27 @@ func (e workoutEvents) post(ctx context.Context, sub workoutSubscription, id str
 	req.Header.Set("X-MCP-Subscription-Id", sub.ID)
 	resp, err := e.client.Do(req)
 	if err != nil {
-		return 0, ""
+		return 0, "", workoutCallbackOutcome(err)
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return resp.StatusCode, "", "http_error"
+	}
 	if verify {
 		var ack struct{ Challenge string }
 		raw, err := io.ReadAll(io.LimitReader(resp.Body, 4097))
-		if err == nil && len(raw) <= 4096 && json.Unmarshal(raw, &ack) == nil {
-			return resp.StatusCode, ack.Challenge
+		if err != nil {
+			return resp.StatusCode, "", "response_read_error"
 		}
+		if len(raw) > 4096 {
+			return resp.StatusCode, "", "response_too_large"
+		}
+		if json.Unmarshal(raw, &ack) != nil || ack.Challenge == "" {
+			return resp.StatusCode, "", "invalid_challenge_response"
+		}
+		return resp.StatusCode, ack.Challenge, "success"
 	}
-	return resp.StatusCode, ""
+	return resp.StatusCode, "", "success"
 }
 
 func (e workoutEvents) active(db *gorm.DB, now time.Time) *gorm.DB {
@@ -435,7 +501,9 @@ func (e workoutEvents) deliver(ctx context.Context) (bool, error) {
 			return tx.Delete(&row).Error
 		}
 		body, _ := json.Marshal(map[string]any{"eventId": row.EventID, "name": workoutCreated, "timestamp": row.Occurred, "data": map[string]string{"activity_id": row.ActivityID, "kind": row.Kind}, "cursor": nil})
-		code, _ := e.post(ctx, sub, row.EventID, body, false)
+		start := time.Now()
+		code, _, outcome := e.post(ctx, sub, row.EventID, body, false)
+		e.logCallback(ctx, "delivery", code, outcome, time.Since(start))
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}

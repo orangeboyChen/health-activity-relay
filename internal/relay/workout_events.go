@@ -11,6 +11,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"mime"
@@ -142,7 +143,7 @@ func workoutCallbackDial(lookup func(context.Context, string, string) ([]netip.A
 		}
 		for _, ip := range ips {
 			if !publicCallbackIP(ip) {
-				return nil, errCallbackNonPublic
+				return nil, fmt.Errorf("%w: resolver returned %s", errCallbackNonPublic, ip)
 			}
 		}
 		var failures []error
@@ -347,12 +348,13 @@ func (e workoutEvents) request(ctx context.Context, grant, method string, raw js
 		challenge := rand.Text()
 		body, _ := json.Marshal(map[string]string{"type": "verification", "challenge": challenge})
 		start := time.Now()
-		code, ack, outcome := e.post(ctx, sub, "msg_verification_"+rand.Text(), body, true)
+		code, ack, outcome, detail := e.post(ctx, sub, "msg_verification_"+rand.Text(), body, true)
 		verified := code >= 200 && code < 300 && hmac.Equal([]byte(challenge), []byte(ack))
 		if outcome == "success" && !verified {
 			outcome = "challenge_mismatch"
+			detail = "callback returned a different challenge"
 		}
-		e.logCallback(ctx, "verification", code, outcome, time.Since(start))
+		e.logCallback(ctx, "verification", code, outcome, detail, time.Since(start))
 		if !verified {
 			return nil, -32015, "Callback verification failed"
 		}
@@ -365,21 +367,93 @@ func (e workoutEvents) request(ctx context.Context, grant, method string, raw js
 	return map[string]any{"id": id, "refreshBefore": sub.Expires, "cursor": nil, "truncated": false}, 0, ""
 }
 
-// Log only controlled outcome labels, HTTP status and elapsed time. Never
-// include the raw HTTP error, URL, response body, challenge or identifiers.
-func (e workoutEvents) logCallback(ctx context.Context, phase string, status int, outcome string, duration time.Duration) {
+// Log a bounded, sanitized diagnostic, not raw request/response bodies,
+// signed challenges, webhook credentials or callback URLs.
+func (e workoutEvents) logCallback(ctx context.Context, phase string, status int, outcome, detail string, duration time.Duration) {
 	if e.logger != nil {
-		e.logger.InfoContext(ctx, "MCP workout event callback", "phase", phase, "http_status", status, "outcome", outcome, "duration_ms", duration.Milliseconds())
+		attrs := []any{"phase", phase, "http_status", status, "outcome", outcome, "duration_ms", duration.Milliseconds()}
+		if detail != "" {
+			attrs = append(attrs, "error_detail", detail)
+		}
+		e.logger.InfoContext(ctx, "MCP workout event callback", attrs...)
 	}
 }
 
-func (e workoutEvents) post(ctx context.Context, sub workoutSubscription, id string, body []byte, verify bool) (int, string, string) {
+var callbackDiagnosticURL = regexp.MustCompile(`(?i)https?://[^\s"<>]+`)
+var callbackDiagnosticCredential = regexp.MustCompile(`(?i)(whsec_[A-Za-z0-9_+/=-]+|bearer[ \t]+[A-Za-z0-9_./+~=-]+)`)
+
+// redactCallbackDetail is applied prior to truncation, so no partial secret
+// is retained at the truncation boundary. Strip known credential values even
+// if a remote error echoes them without the usual header/field name.
+func redactCallbackDetail(detail string, sub workoutSubscription, id, signature, challenge string) string {
+	values := []string{sub.URL, sub.ID, sub.GrantHash, id, signature, strings.TrimPrefix(signature, "v1,"), challenge}
+	if len(sub.Secret) > 0 {
+		values = append(values, base64.StdEncoding.EncodeToString(sub.Secret), base64.RawStdEncoding.EncodeToString(sub.Secret),
+			base64.URLEncoding.EncodeToString(sub.Secret), base64.RawURLEncoding.EncodeToString(sub.Secret), hex.EncodeToString(sub.Secret))
+	}
+	if u, err := url.Parse(sub.URL); err == nil {
+		values = append(values, u.Hostname())
+		if len(u.Path) >= 8 {
+			values = append(values, u.Path, u.EscapedPath(), strings.TrimPrefix(u.Path, "/"))
+		}
+		for _, vs := range u.Query() {
+			for _, v := range vs {
+				values = append(values, v, url.QueryEscape(v))
+			}
+		}
+	}
+	// Replace the longest values first to avoid exposing overlapping secrets.
+	slices.SortFunc(values, func(a, b string) int { return len(b) - len(a) })
+	for _, v := range values {
+		if v != "" {
+			detail = strings.ReplaceAll(detail, v, "[redacted]")
+		}
+	}
+	detail = callbackDiagnosticURL.ReplaceAllString(detail, "[redacted-url]")
+	detail = callbackDiagnosticCredential.ReplaceAllString(detail, "[redacted-credential]")
+	detail = strings.Join(strings.Fields(detail), " ")
+	runes := []rune(detail)
+	if len(runes) > 400 {
+		detail = string(runes[:400]) + "…"
+	}
+	return detail
+}
+
+// Extract a small error message from the receiver, not the full body. In
+// particular never print HTML or arbitrary structured challenge responses.
+func callbackHTTPError(resp *http.Response) string {
+	status := http.StatusText(resp.StatusCode)
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4097))
+	if err != nil || len(raw) > 4096 {
+		return status
+	}
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(raw, &fields) == nil {
+		for _, k := range []string{"message", "detail", "error"} {
+			var value string
+			if json.Unmarshal(fields[k], &value) == nil && value != "" {
+				return status + ": " + value
+			}
+		}
+		var nested struct{ Message string }
+		if json.Unmarshal(fields["error"], &nested) == nil && nested.Message != "" {
+			return status + ": " + nested.Message
+		}
+	}
+	media, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+	if media == "text/plain" && len(strings.TrimSpace(string(raw))) > 0 {
+		return status + ": " + string(raw)
+	}
+	return status
+}
+
+func (e workoutEvents) post(ctx context.Context, sub workoutSubscription, id string, body []byte, verify bool) (int, string, string, string) {
 	if !e.allowedCallback(sub.URL) {
-		return 403, "", "callback_not_allowed"
+		return 403, "", "callback_not_allowed", "callback destination rejected by URL policy"
 	}
 	req, err := http.NewRequestWithContext(ctx, "POST", sub.URL, bytes.NewReader(body))
 	if err != nil {
-		return 403, "", "request_error"
+		return 403, "", "request_error", redactCallbackDetail(err.Error(), sub, id, "", "")
 	}
 	stamp := strconv.FormatInt(time.Now().Unix(), 10)
 	mac := hmac.New(sha256.New, sub.Secret)
@@ -388,31 +462,52 @@ func (e workoutEvents) post(ctx context.Context, sub workoutSubscription, id str
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("webhook-id", id)
 	req.Header.Set("webhook-timestamp", stamp)
-	req.Header.Set("webhook-signature", "v1,"+base64.StdEncoding.EncodeToString(mac.Sum(nil)))
+	signature := "v1," + base64.StdEncoding.EncodeToString(mac.Sum(nil))
+	req.Header.Set("webhook-signature", signature)
+	var sent struct{ Challenge string }
+	if verify {
+		_ = json.Unmarshal(body, &sent)
+	}
+	sanitize := func(detail string) string {
+		return redactCallbackDetail(detail, sub, id, signature, sent.Challenge)
+	}
 	req.Header.Set("X-MCP-Subscription-Id", sub.ID)
 	resp, err := e.client.Do(req)
 	if err != nil {
-		return 0, "", workoutCallbackOutcome(err)
+		// http.Client wraps transport errors in url.Error, whose Error() includes the full URL.
+		var urlErr *url.Error
+		detail := err.Error()
+		if errors.As(err, &urlErr) {
+			detail = urlErr.Err.Error()
+		}
+		return 0, "", workoutCallbackOutcome(err), sanitize(detail)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return resp.StatusCode, "", "http_error"
+		detail := http.StatusText(resp.StatusCode)
+		if verify {
+			detail = callbackHTTPError(resp)
+		}
+		return resp.StatusCode, "", "http_error", sanitize(detail)
 	}
 	if verify {
 		var ack struct{ Challenge string }
 		raw, err := io.ReadAll(io.LimitReader(resp.Body, 4097))
 		if err != nil {
-			return resp.StatusCode, "", "response_read_error"
+			return resp.StatusCode, "", "response_read_error", sanitize(err.Error())
 		}
 		if len(raw) > 4096 {
-			return resp.StatusCode, "", "response_too_large"
+			return resp.StatusCode, "", "response_too_large", "verification response exceeded 4096 bytes"
 		}
-		if json.Unmarshal(raw, &ack) != nil || ack.Challenge == "" {
-			return resp.StatusCode, "", "invalid_challenge_response"
+		if json.Unmarshal(raw, &ack) != nil {
+			return resp.StatusCode, "", "invalid_challenge_response", "response is not a JSON challenge object"
 		}
-		return resp.StatusCode, ack.Challenge, "success"
+		if ack.Challenge == "" {
+			return resp.StatusCode, "", "invalid_challenge_response", "response challenge is missing or empty"
+		}
+		return resp.StatusCode, ack.Challenge, "success", ""
 	}
-	return resp.StatusCode, "", "success"
+	return resp.StatusCode, "", "success", ""
 }
 
 func (e workoutEvents) active(db *gorm.DB, now time.Time) *gorm.DB {
@@ -502,8 +597,8 @@ func (e workoutEvents) deliver(ctx context.Context) (bool, error) {
 		}
 		body, _ := json.Marshal(map[string]any{"eventId": row.EventID, "name": workoutCreated, "timestamp": row.Occurred, "data": map[string]string{"activity_id": row.ActivityID, "kind": row.Kind}, "cursor": nil})
 		start := time.Now()
-		code, _, outcome := e.post(ctx, sub, row.EventID, body, false)
-		e.logCallback(ctx, "delivery", code, outcome, time.Since(start))
+		code, _, outcome, detail := e.post(ctx, sub, row.EventID, body, false)
+		e.logCallback(ctx, "delivery", code, outcome, detail, time.Since(start))
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}

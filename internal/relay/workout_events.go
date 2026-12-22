@@ -139,6 +139,7 @@ func (e workoutEvents) allowedCallback(raw string) bool {
 }
 
 type workoutEventParams struct {
+	Meta      map[string]json.RawMessage `json:"_meta,omitempty"` // MCP 2.0 request metadata, not subscription identity.
 	Name      string
 	Arguments struct{ Kinds []string }
 	Delivery  struct{ Mode, URL, Secret string }
@@ -167,7 +168,7 @@ func (p *workoutEventParams) canonical(unsubscribe bool) bool {
 var workoutDefinition = json.RawMessage(`{"events":[{"name":"workout.created","description":"A new workout of any sport was saved in Health Activity Relay. Read the activity by ID for details.","delivery":["webhook"],"inputSchema":{"type":"object","properties":{"kinds":{"type":"array","items":{"type":"string"},"description":"Optional Relay sport types (such as run, ride or strength). Omit for all sports."}},"additionalProperties":false},"payloadSchema":{"type":"object","properties":{"activity_id":{"type":"string"},"kind":{"type":"string"}},"required":["activity_id","kind"],"additionalProperties":false}}]}`)
 
 // The current SDK does not expose this draft capability. Adapt only the
-// stateless JSON initialize response and handle the three draft methods here.
+// stateless JSON discovery responses and handle the three draft methods here.
 type eventResponse struct {
 	header http.Header
 	bytes.Buffer
@@ -200,26 +201,30 @@ func (e workoutEvents) wrap(next http.Handler) http.Handler {
 			return
 		}
 		switch rpc.Method {
-		case "initialize":
+		case "initialize", "server/discover":
 			response := &eventResponse{header: make(http.Header), status: 200}
 			next.ServeHTTP(response, r)
 			raw := response.Bytes()
-			var init struct {
+			var discovery struct {
 				JSONRPC string                     `json:"jsonrpc"`
 				ID      json.RawMessage            `json:"id"`
 				Result  map[string]json.RawMessage `json:"result"`
 			}
 			var caps map[string]json.RawMessage
 			advertised := false
-			if response.status == 200 && json.Unmarshal(raw, &init) == nil &&
-				json.Unmarshal(init.Result["capabilities"], &caps) == nil && caps != nil {
+			if response.status == 200 && json.Unmarshal(raw, &discovery) == nil &&
+				json.Unmarshal(discovery.Result["capabilities"], &caps) == nil && caps != nil {
 				caps["events"] = json.RawMessage("{}")
-				init.Result["capabilities"], _ = json.Marshal(caps)
-				raw, _ = json.Marshal(init)
+				discovery.Result["capabilities"], _ = json.Marshal(caps)
+				if rpc.Method == "server/discover" {
+					// The added capability is specific to this authenticated principal.
+					discovery.Result["cacheScope"] = json.RawMessage(`"private"`)
+				}
+				raw, _ = json.Marshal(discovery)
 				response.header.Del("Content-Length")
 				advertised = true
 			}
-			e.logDiscovery(r.Context(), "initialize", "http_status", response.status, "advertised_events", advertised)
+			e.logDiscovery(r.Context(), rpc.Method, "http_status", response.status, "advertised_events", advertised)
 			for k, values := range response.header {
 				w.Header()[k] = values
 			}
@@ -246,9 +251,6 @@ func (e workoutEvents) wrap(next http.Handler) http.Handler {
 			}
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(reply)
-		case "server/discover":
-			e.logDiscovery(r.Context(), "server/discover", "handled", false)
-			next.ServeHTTP(w, r)
 		default:
 			next.ServeHTTP(w, r)
 		}

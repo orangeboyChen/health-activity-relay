@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -165,9 +166,79 @@ func TestWorkoutEventSignedTransport(t *testing.T) {
 		}
 		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"challenge":"challenge"}`))}, nil
 	})}}
-	code, challenge := e.post(t.Context(), workoutSubscription{ID: "sub_test", URL: "https://events.example.com/test", Secret: secret}, "msg_test", []byte(`{"type":"verification","challenge":"challenge"}`), true)
-	if code != 200 || challenge != "challenge" {
+	code, challenge, outcome, _ := e.post(t.Context(), workoutSubscription{ID: "sub_test", URL: "https://events.example.com/test", Secret: secret}, "msg_test", []byte(`{"type":"verification","challenge":"challenge"}`), true)
+	if code != 200 || challenge != "challenge" || outcome != "success" {
 		t.Fatal("challenge not returned")
+	}
+}
+
+func TestWorkoutCallbackOutcomeDiagnostics(t *testing.T) {
+	sub := workoutSubscription{URL: "https://events.example.com/private-path", Secret: make([]byte, 32), ID: "private-id"}
+	for _, tc := range []struct {
+		name         string
+		transportErr error
+		status       int
+		body         string
+		want         string
+	}{
+		{"DNS", &net.DNSError{Err: "lookup failed", Name: "private-host"}, 0, "", "dns_error"},
+		{"nonpublic", errCallbackNonPublic, 0, "", "non_public_address"},
+		{"no addresses", errCallbackNoAddresses, 0, "", "dns_no_addresses"},
+		{"connect", errCallbackConnection, 0, "", "connect_error"},
+		{"timeout", context.DeadlineExceeded, 0, "", "timeout"},
+		{"cancel", context.Canceled, 0, "", "canceled"},
+		{"TLS certificate", &tls.CertificateVerificationError{Err: errors.New("private-certificate")}, 0, "", "tls_certificate_error"},
+		{"generic", errors.New("private-transport"), 0, "", "transport_error"},
+		{"HTTP error", nil, 403, "private-response", "http_error"},
+		{"oversized", nil, 200, strings.Repeat("x", 4097), "response_too_large"},
+		{"bad JSON", nil, 200, "private-response", "invalid_challenge_response"},
+		{"empty", nil, 200, `{}`, "invalid_challenge_response"},
+		{"valid", nil, 200, `{"challenge":"private-challenge"}`, "success"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var logs bytes.Buffer
+			e := workoutEvents{logger: slog.New(slog.NewTextHandler(&logs, nil)), client: &http.Client{Transport: workoutRoundTrip(func(*http.Request) (*http.Response, error) {
+				if tc.transportErr != nil {
+					return nil, tc.transportErr
+				}
+				return &http.Response{StatusCode: tc.status, Body: io.NopCloser(strings.NewReader(tc.body))}, nil
+			})}}
+			status, _, outcome, detail := e.post(t.Context(), sub, "private-event", nil, true)
+			if status != tc.status || outcome != tc.want {
+				t.Fatalf("got status %d outcome %q; want %d %q", status, outcome, tc.status, tc.want)
+			}
+			e.logCallback(t.Context(), "verification", status, outcome, detail, time.Millisecond)
+			if strings.Contains(logs.String(), sub.URL) || strings.Contains(logs.String(), sub.ID) || strings.Contains(logs.String(), "private-event") || strings.Contains(logs.String(), "private-challenge") || !strings.Contains(logs.String(), "outcome="+tc.want) {
+				t.Fatalf("invalid redacted diagnostic: %s", logs.String())
+			}
+		})
+	}
+}
+
+func TestWorkoutCallbackErrorDetailRedactsSecrets(t *testing.T) {
+	sub := workoutSubscription{URL: "https://events.example.com/private-path?token=query-private", ID: "sub_private-id", Secret: []byte("synthetic signing key for test only")}
+	challenge := "private-challenge"
+	body, _ := json.Marshal(map[string]string{"type": "verification", "challenge": challenge})
+	e := workoutEvents{client: &http.Client{Transport: workoutRoundTrip(func(r *http.Request) (*http.Response, error) {
+		b, _ := json.Marshal(map[string]any{"error": map[string]string{"message": "signature invalid " + sub.URL + " " + sub.ID + " " + challenge + " " + r.Header.Get("webhook-signature") + " whsec_" + base64.StdEncoding.EncodeToString(sub.Secret) + " query-private Bearer another-token"}})
+		return &http.Response{StatusCode: 401, Body: io.NopCloser(bytes.NewReader(b))}, nil
+	})}}
+	code, _, outcome, detail := e.post(t.Context(), sub, "evt_private-id", body, true)
+	if code != 401 || outcome != "http_error" || !strings.Contains(detail, "signature invalid") {
+		t.Fatalf("missing error detail: %s", detail)
+	}
+	for _, secret := range []string{sub.URL, sub.ID, challenge, "query-private", "another-token", base64.StdEncoding.EncodeToString(sub.Secret)} {
+		if strings.Contains(detail, secret) {
+			t.Fatalf("secret leaked in callback diagnostic")
+		}
+	}
+	// DNS/connection errors retain the underlying reason, but not the URL.
+	e.client.Transport = workoutRoundTrip(func(r *http.Request) (*http.Response, error) {
+		return nil, fmt.Errorf("dial TCP: connection refused at %s", r.URL)
+	})
+	_, _, _, detail = e.post(t.Context(), sub, "evt_private", body, true)
+	if !strings.Contains(detail, "connection refused") || strings.Contains(detail, sub.URL) || strings.Contains(detail, "query-private") {
+		t.Fatalf("bad transport detail: %s", detail)
 	}
 }
 
@@ -329,6 +400,8 @@ func TestWorkoutCallbackDialPinsTheValidatedAddress(t *testing.T) {
 			return []netip.Addr{ip1, ip2}, nil
 		case "unreachable.example":
 			return []netip.Addr{ip1}, nil
+		case "empty.example":
+			return nil, nil
 		default:
 			return nil, errors.New("DNS failure")
 		}
@@ -342,12 +415,14 @@ func TestWorkoutCallbackDialPinsTheValidatedAddress(t *testing.T) {
 		}
 		return nil, errors.New("connection failed")
 	})
-	for _, address := range []string{"invalid", "mixed.example:443", "missing.example:443"} {
-		if conn, err := dial(t.Context(), "tcp", address); err == nil || conn != nil {
-			t.Fatalf("unexpected dial to %s", address)
+	for _, tc := range []struct{ address, outcome string }{
+		{"invalid", "transport_error"}, {"mixed.example:443", "non_public_address"}, {"missing.example:443", "dns_error"}, {"empty.example:443", "dns_no_addresses"},
+	} {
+		if conn, err := dial(t.Context(), "tcp", tc.address); err == nil || conn != nil || workoutCallbackOutcome(err) != tc.outcome {
+			t.Fatalf("unexpected dial to %s: %v", tc.address, err)
 		}
 	}
-	if resolutions != 2 || len(dialed) != 0 {
+	if resolutions != 3 || len(dialed) != 0 {
 		t.Fatalf("unsafe attempt: %d %v", resolutions, dialed)
 	}
 	if conn, err := dial(t.Context(), "tcp", "public.example:443"); err != nil || conn != a || strings.Join(dialed, ",") != "1.1.1.1:443,[2606:4700:4700::1111]:443" {
@@ -381,13 +456,13 @@ func TestWorkoutSubscriptionRejectsInvalidParameters(t *testing.T) {
 		t.Fatal("unauthenticated event accepted")
 	}
 	bad := workoutSubscription{URL: "https://not-allowlisted.example/test"}
-	if status, _ := e.post(t.Context(), bad, "synthetic", nil, false); status != 403 {
+	if status, _, _, _ := e.post(t.Context(), bad, "synthetic", nil, false); status != 403 {
 		t.Fatalf("callback bypassed allowlist: %d", status)
 	}
 	e.client = &http.Client{Transport: workoutRoundTrip(func(*http.Request) (*http.Response, error) { return nil, errors.New("offline") })}
 	bad.URL = "https://events.example.com/a"
 	bad.Secret = make([]byte, 32)
-	if status, _ := e.post(t.Context(), bad, "synthetic", nil, false); status != 0 {
+	if status, _, _, _ := e.post(t.Context(), bad, "synthetic", nil, false); status != 0 {
 		t.Fatalf("transport error acknowledged: %d", status)
 	}
 }

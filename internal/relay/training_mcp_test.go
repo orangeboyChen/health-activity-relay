@@ -366,6 +366,16 @@ func TestTrainingMCPConfigurationAndInputErrors(t *testing.T) {
 	if c, err := ManagementFromEnv(env); err != nil || c.MCP.Enabled() {
 		t.Fatal("legacy token should have no effect")
 	}
+	values["MCP_BEARER_TOKEN"] = "fixture-static-bearer"
+	if _, err := ManagementFromEnv(env); err == nil || !strings.Contains(err.Error(), "DATABASE_URL") {
+		t.Fatalf("filesystem mode accepted a static MCP token: %v", err)
+	}
+	values["DATABASE_URL"] = "postgres"
+	if c, err := ManagementFromEnv(env); err != nil || c.MCP.Enabled() || c.MCP.BearerToken != values["MCP_BEARER_TOKEN"] {
+		t.Fatalf("managed mode failed to load a static MCP token: %v", err)
+	}
+	delete(values, "DATABASE_URL")
+	delete(values, "MCP_BEARER_TOKEN")
 	values["OAUTH_CLIENT_ID"] = "test"
 	if _, err := ManagementFromEnv(env); err == nil {
 		t.Fatal("filesystem mode silently accepted MCP configuration")

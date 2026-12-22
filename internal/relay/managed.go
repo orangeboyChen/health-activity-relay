@@ -69,6 +69,9 @@ func ManagementFromEnv(env func(string) string) (ManagementConfig, error) {
 		if c.MCP.Enabled() || c.WorkoutEventsHost != "" || c.WorkoutEventsEnabled {
 			return c, errors.New("MCP OAuth requires managed storage (DATABASE_URL)")
 		}
+		if c.MCP.BearerToken != "" {
+			return c, errors.New("MCP_BEARER_TOKEN requires managed storage (DATABASE_URL)")
+		}
 		return c, nil
 	}
 	if raw := env("MAX_TCX_BYTES"); raw != "" {

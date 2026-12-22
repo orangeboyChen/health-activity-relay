@@ -199,12 +199,15 @@ func (f *oauthFixture) login(h http.Handler) string {
 func TestManagedMCPOAuth(t *testing.T) {
 	config, management, openMCP := managedForTest(t)
 	f := newOAuthFixture(t)
+	const staticToken = "fixture-static-bearer"
 	if tools, err := trainingClient(t, openMCP, "").ListTools(t.Context(), nil); err != nil || len(tools.Tools) != 3 {
 		t.Fatalf("open tools: %v", err)
 	}
 	f.do(openMCP, oauthRequest("GET", "/.well-known/oauth-authorization-server"), 404)
 	management.MCP = f.config
+	management.MCP.BearerToken = staticToken
 	management.MCPPublicOrigin = publicMCPOrigin + "/"
+	management.WorkoutEventsEnabled = true
 	open := func() http.Handler {
 		h, closeDB, err := newManaged(t.Context(), config, management, slog.New(slog.NewTextHandler(io.Discard, nil)), false)
 		if err != nil {
@@ -245,6 +248,9 @@ func TestManagedMCPOAuth(t *testing.T) {
 	for _, token := range []string{"", "retired-static-token", "provider-token", config.ReadToken, config.IngestToken} {
 		reject(h, token)
 	}
+	if tools, err := trainingClient(t, h, staticToken).ListTools(t.Context(), nil); err != nil || len(tools.Tools) != 3 {
+		t.Fatalf("static bearer tools: %v", err)
+	}
 	verifier := oauth2.GenerateVerifier()
 	for key, value := range map[string]string{"client_id": "https://chatgpt.com.evil.example/oauth/client.json", "redirect_uri": "https://chatgpt.com/connector/oauth/other", "code_challenge_method": "plain", "resource": adminOrigin + "/mcp", "scope": "write"} {
 		q := authParams(verifier)
@@ -279,6 +285,19 @@ func TestManagedMCPOAuth(t *testing.T) {
 	}
 	params := codeParams(code, verifier)
 	access, refresh := f.exchange(h, params, 200)
+	for _, client := range []struct {
+		token  string
+		events bool
+	}{{staticToken, false}, {access, true}} {
+		init := httptest.NewRequest("POST", "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}`))
+		init.Header.Set("Authorization", "Bearer "+client.token)
+		init.Header.Set("Content-Type", "application/json")
+		init.Header.Set("Accept", "application/json, text/event-stream")
+		result := f.do(h, init, 200).Body.String()
+		if !strings.Contains(result, `"tools"`) || strings.Contains(result, `"events"`) != client.events {
+			t.Fatalf("unexpected MCP capabilities: %s", result)
+		}
+	}
 	f.exchange(h, params, 400)
 	reject(h, refresh)
 	restarted := open()

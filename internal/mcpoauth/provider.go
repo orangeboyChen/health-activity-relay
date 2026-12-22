@@ -18,6 +18,7 @@ func FromEnv(env func(string) string) Config {
 	return Config{
 		Issuer: get("OAUTH_ISSUER"), ClientID: get("OAUTH_CLIENT_ID"),
 		ClientSecret: get("OAUTH_CLIENT_SECRET"), Email: get("OAUTH_ALLOWED_EMAIL"),
+		BearerToken: get("MCP_BEARER_TOKEN"),
 	}
 }
 

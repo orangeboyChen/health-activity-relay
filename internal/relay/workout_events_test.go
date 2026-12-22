@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -53,6 +54,60 @@ func eventTestHandler(e workoutEvents) http.Handler {
 		}
 		return &auth.TokenInfo{UserID: e.binding, Expiration: time.Now().Add(time.Hour), Extra: map[string]any{"grant": "test-grant"}}, nil
 	}, nil)(e.wrap(tools))
+}
+
+func TestWorkoutEventsModernDiscovery(t *testing.T) {
+	var logs bytes.Buffer
+	e := workoutEvents{binding: "synthetic", logger: slog.New(slog.NewTextHandler(&logs, nil))}
+	handler := eventTestHandler(e)
+	request := func(method, params string) map[string]json.RawMessage {
+		t.Helper()
+		req := httptest.NewRequest("POST", "/mcp", strings.NewReader(fmt.Sprintf(`{"jsonrpc":"2.0","id":"modern","method":%q,"params":%s}`, method, params)))
+		req.Header.Set("Authorization", "Bearer synthetic")
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json, text/event-stream")
+		req.Header.Set("Mcp-Protocol-Version", "2026-07-28")
+		req.Header.Set("Mcp-Method", method)
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, req)
+		var reply map[string]json.RawMessage
+		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &reply) != nil || string(reply["id"]) != `"modern"` {
+			t.Fatalf("%s: HTTP %d: %s", method, w.Code, w.Body.String())
+		}
+		return reply
+	}
+	const meta = `{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}`
+	discovery := request("server/discover", meta)
+	var result struct {
+		ResultType        string
+		SupportedVersions []string
+		Capabilities      map[string]json.RawMessage
+		TTLMs             *int
+		CacheScope        string
+		Meta              map[string]json.RawMessage `json:"_meta"`
+	}
+	if err := json.Unmarshal(discovery["result"], &result); err != nil {
+		t.Fatalf("discovery failed: %s", discovery)
+	}
+	if result.ResultType != "complete" || !slices.Contains(result.SupportedVersions, "2026-07-28") ||
+		result.Capabilities["tools"] == nil || string(result.Capabilities["events"]) != "{}" ||
+		result.TTLMs == nil || result.CacheScope != "private" || result.Meta["io.modelcontextprotocol/serverInfo"] == nil {
+		t.Fatalf("invalid MCP 2.0 discovery: %s", discovery["result"])
+	}
+	if got := request("events/list", meta); !strings.Contains(string(got["result"]), workoutCreated) {
+		t.Fatalf("missing workout event: %s", got)
+	}
+	if got := request("tools/list", meta); !strings.Contains(string(got["result"]), "get_activity") {
+		t.Fatalf("missing training tools: %s", got)
+	}
+	// Reaching signing-secret validation proves valid modern protocol metadata
+	// was accepted, without creating any subscription or contacting a callback.
+	if got := request("events/subscribe", `{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28"},"name":"workout.created","arguments":{},"delivery":{"mode":"webhook","url":"https://events.example.com/callback","secret":"invalid"}}`); !strings.Contains(string(got["error"]), "Invalid signing secret") {
+		t.Fatalf("modern subscription parameters rejected before secret validation: %s", got)
+	}
+	if !strings.Contains(logs.String(), "method=server/discover http_status=200 advertised_events=true") {
+		t.Fatal("missing modern discovery diagnostic")
+	}
 }
 
 func TestWorkoutEventDiscoverAndCallbackPolicy(t *testing.T) {
@@ -179,7 +234,7 @@ func TestManagedWorkoutEventLifecycle(t *testing.T) {
 	secret := "whsec_" + base64.StdEncoding.EncodeToString(make([]byte, 32))
 	send := func(method, kinds, path string) map[string]json.RawMessage {
 		t.Helper()
-		return exerciseEventRPC(t, handler, method, fmt.Sprintf(`{"name":"workout.created","arguments":%s,"maxAgeMs":0,"delivery":{"mode":"webhook","url":"https://events.example.com/%s","secret":%q}}`, kinds, path, secret), true)
+		return exerciseEventRPC(t, handler, method, fmt.Sprintf(`{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}},"name":"workout.created","arguments":%s,"maxAgeMs":0,"delivery":{"mode":"webhook","url":"https://events.example.com/%s","secret":%q}}`, kinds, path, secret), true)
 	}
 	for i := 0; i < 2; i++ {
 		if res := send("events/subscribe", "{}", "all"); res["result"] == nil {
@@ -402,12 +457,5 @@ func TestWorkoutEventNegotiationLogsOnlyMethodsAndOutcomes(t *testing.T) {
 	handler.ServeHTTP(w, req)
 	if w.Code != 415 || !strings.Contains(logs.String(), "method=events/list http_status=415") {
 		t.Fatalf("unsupported media type not logged")
-	}
-	req = httptest.NewRequest("POST", "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{}}`))
-	req.Header.Set("Authorization", "Bearer synthetic")
-	w = httptest.NewRecorder()
-	handler.ServeHTTP(w, req)
-	if !strings.Contains(logs.String(), "method=server/discover handled=false") {
-		t.Fatal("missing unsupported discovery diagnostic")
 	}
 }

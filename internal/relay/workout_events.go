@@ -210,13 +210,16 @@ func (e workoutEvents) wrap(next http.Handler) http.Handler {
 				Result  map[string]json.RawMessage `json:"result"`
 			}
 			var caps map[string]json.RawMessage
+			advertised := false
 			if response.status == 200 && json.Unmarshal(raw, &init) == nil &&
 				json.Unmarshal(init.Result["capabilities"], &caps) == nil && caps != nil {
 				caps["events"] = json.RawMessage("{}")
 				init.Result["capabilities"], _ = json.Marshal(caps)
 				raw, _ = json.Marshal(init)
 				response.header.Del("Content-Length")
+				advertised = true
 			}
+			e.logDiscovery(r.Context(), "initialize", "http_status", response.status, "advertised_events", advertised)
 			for k, values := range response.header {
 				w.Header()[k] = values
 			}
@@ -225,11 +228,13 @@ func (e workoutEvents) wrap(next http.Handler) http.Handler {
 		case "events/list", "events/subscribe", "events/unsubscribe":
 			media, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
 			if media != "application/json" {
+				e.logDiscovery(r.Context(), rpc.Method, "http_status", http.StatusUnsupportedMediaType)
 				http.Error(w, "expected application/json", http.StatusUnsupportedMediaType)
 				return
 			}
 			grant, _ := token.Extra["grant"].(string)
 			result, code, reason := e.request(r.Context(), grant, rpc.Method, rpc.Params)
+			e.logDiscovery(r.Context(), rpc.Method, "rpc_code", code)
 			reply := map[string]any{"jsonrpc": "2.0", "id": rpc.ID}
 			if code == 0 {
 				reply["result"] = result
@@ -241,10 +246,20 @@ func (e workoutEvents) wrap(next http.Handler) http.Handler {
 			}
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(reply)
+		case "server/discover":
+			e.logDiscovery(r.Context(), "server/discover", "handled", false)
+			next.ServeHTTP(w, r)
 		default:
 			next.ServeHTTP(w, r)
 		}
 	})
+}
+
+// Log server-owned method names and outcomes only, never request fields.
+func (e workoutEvents) logDiscovery(ctx context.Context, method string, fields ...any) {
+	if e.logger != nil {
+		e.logger.InfoContext(ctx, "MCP workout event negotiation", append([]any{"method", method}, fields...)...)
+	}
 }
 
 func (e workoutEvents) request(ctx context.Context, grant, method string, raw json.RawMessage) (any, int, string) {

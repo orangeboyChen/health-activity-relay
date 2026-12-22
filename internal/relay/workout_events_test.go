@@ -379,3 +379,35 @@ func TestWorkoutEventsEnablementStillRequiresManagedOAuth(t *testing.T) {
 		t.Fatalf("invalid optional host accepted: %v", err)
 	}
 }
+
+func TestWorkoutEventNegotiationLogsOnlyMethodsAndOutcomes(t *testing.T) {
+	var logs bytes.Buffer
+	e := workoutEvents{binding: "test", logger: slog.New(slog.NewTextHandler(&logs, nil))}
+	handler := eventTestHandler(e)
+	exerciseEventRPC(t, handler, "initialize", `{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"private-client-info","version":"1"}}`, true)
+	exerciseEventRPC(t, handler, "events/list", "{}", true)
+	exerciseEventRPC(t, handler, "events/subscribe", `{"name":"workout.created","delivery":{"mode":"webhook","url":"https://localhost/private-callback","secret":"private-secret"}}`, true)
+	got := logs.String()
+	for _, wanted := range []string{"method=initialize http_status=200 advertised_events=true", "method=events/list rpc_code=0", "method=events/subscribe rpc_code=-32602"} {
+		if !strings.Contains(got, wanted) {
+			t.Fatalf("missing diagnostic %q: %s", wanted, got)
+		}
+	}
+	if strings.Contains(got, "private-") {
+		t.Fatalf("logged a request field: %s", got)
+	}
+	req := httptest.NewRequest("POST", "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"events/list","params":{}}`))
+	req.Header.Set("Authorization", "Bearer synthetic")
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+	if w.Code != 415 || !strings.Contains(logs.String(), "method=events/list http_status=415") {
+		t.Fatalf("unsupported media type not logged")
+	}
+	req = httptest.NewRequest("POST", "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{}}`))
+	req.Header.Set("Authorization", "Bearer synthetic")
+	w = httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+	if !strings.Contains(logs.String(), "method=server/discover handled=false") {
+		t.Fatal("missing unsupported discovery diagnostic")
+	}
+}

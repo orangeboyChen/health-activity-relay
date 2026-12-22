@@ -414,7 +414,7 @@ func TestWorkoutCallbackDialPinsTheValidatedAddress(t *testing.T) {
 			return a, nil
 		}
 		return nil, errors.New("connection failed")
-	})
+	}, false)
 	for _, tc := range []struct{ address, outcome string }{
 		{"invalid", "transport_error"}, {"mixed.example:443", "non_public_address"}, {"missing.example:443", "dns_error"}, {"empty.example:443", "dns_no_addresses"},
 	} {
@@ -432,8 +432,50 @@ func TestWorkoutCallbackDialPinsTheValidatedAddress(t *testing.T) {
 		t.Fatal("unreachable destination returned success")
 	}
 	req := httptest.NewRequest("GET", "https://events.example.com", nil)
-	if err := workoutWebhookClient().CheckRedirect(req, nil); !errors.Is(err, http.ErrUseLastResponse) {
+	if err := workoutWebhookClient(false).CheckRedirect(req, nil); !errors.Is(err, http.ErrUseLastResponse) {
 		t.Fatal("redirects must not be followed")
+	}
+}
+
+func TestWorkoutCallbackFakeIPOptIn(t *testing.T) {
+	fake := netip.MustParseAddr("198.18.31.93")
+	for _, ip := range []string{"198.18.0.0", "198.18.31.93", "198.19.255.255", "::ffff:198.18.31.93"} {
+		addr := netip.MustParseAddr(ip)
+		if workoutCallbackIPAllowed(addr, false) || !workoutCallbackIPAllowed(addr, true) {
+			t.Fatalf("Fake-IP must require explicit opt-in: %s", ip)
+		}
+	}
+	for _, ip := range []string{"127.0.0.1", "10.0.0.1", "172.16.0.1", "192.168.1.1", "169.254.169.254", "100.64.0.1", "::1", "fc00::1", "198.51.100.1"} {
+		if workoutCallbackIPAllowed(netip.MustParseAddr(ip), true) {
+			t.Fatalf("unexpected private/reserved address allowed: %s", ip)
+		}
+	}
+	a, b := net.Pipe()
+	defer a.Close()
+	defer b.Close()
+	var dialed []string
+	lookup := func(_ context.Context, _, host string) ([]netip.Addr, error) {
+		if host == "mixed.example" {
+			return []netip.Addr{fake, netip.MustParseAddr("192.168.0.1")}, nil
+		}
+		return []netip.Addr{fake}, nil
+	}
+	connect := func(_ context.Context, _, address string) (net.Conn, error) {
+		dialed = append(dialed, address)
+		return a, nil
+	}
+	if _, err := workoutCallbackDial(lookup, connect, false)(t.Context(), "tcp", "events.example:443"); !errors.Is(err, errCallbackNonPublic) || len(dialed) != 0 {
+		t.Fatalf("default accepted Fake-IP: %v %v", dialed, err)
+	}
+	dial := workoutCallbackDial(lookup, connect, true)
+	if _, err := dial(t.Context(), "tcp", "mixed.example:443"); !errors.Is(err, errCallbackNonPublic) || len(dialed) != 0 {
+		t.Fatalf("mixed private result accepted: %v %v", dialed, err)
+	}
+	if conn, err := dial(t.Context(), "tcp", "events.example:443"); err != nil || conn != a || len(dialed) != 1 || dialed[0] != "198.18.31.93:443" {
+		t.Fatalf("trusted Fake-IP was not dialed as returned: %v %v", dialed, err)
+	}
+	if err := workoutWebhookClient(true).CheckRedirect(nil, nil); !errors.Is(err, http.ErrUseLastResponse) {
+		t.Fatal("Fake-IP mode must still block redirects")
 	}
 }
 
@@ -494,8 +536,9 @@ func TestWorkoutEventsEnablementStillRequiresManagedOAuth(t *testing.T) {
 	config := testConfig(t)
 	env["DATABASE_URL"] = "unused"
 	env["ADMIN_ORIGIN"] = adminOrigin
+	env["MCP_EVENTS_ALLOW_FAKE_IP"] = "true"
 	management, err := ManagementFromEnv(read)
-	if err != nil || !management.WorkoutEventsEnabled || management.WorkoutEventsHost != "" {
+	if err != nil || !management.WorkoutEventsEnabled || !management.WorkoutEventsAllowFakeIP || management.WorkoutEventsHost != "" {
 		t.Fatalf("events flag not loaded: %v", err)
 	}
 	if _, _, err := newManaged(t.Context(), config, management, slog.Default(), false); err == nil || !strings.Contains(err.Error(), "events require OAuth") {

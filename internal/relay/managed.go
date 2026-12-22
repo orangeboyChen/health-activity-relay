@@ -22,37 +22,39 @@ import (
 )
 
 type ManagementConfig struct {
-	DatabaseURL          string
-	Endpoint             string
-	Bucket               string
-	Region               string
-	AccessKey            string
-	SecretKey            string
-	Origin               string
-	RPID                 string
-	RPDisplayName        string
-	ActivityZone         string
-	MCP                  mcpoauth.Config
-	MCPPublicOrigin      string
-	WorkoutEventsHost    string
-	WorkoutEventsEnabled bool
-	BootstrapToken       string
-	BlogRepository       string
-	BlogToken            string
-	TCXLimit             int64
-	ImportLegacy         bool
-	OpenSetup            bool
+	DatabaseURL              string
+	Endpoint                 string
+	Bucket                   string
+	Region                   string
+	AccessKey                string
+	SecretKey                string
+	Origin                   string
+	RPID                     string
+	RPDisplayName            string
+	ActivityZone             string
+	MCP                      mcpoauth.Config
+	MCPPublicOrigin          string
+	WorkoutEventsHost        string
+	WorkoutEventsEnabled     bool
+	WorkoutEventsAllowFakeIP bool
+	BootstrapToken           string
+	BlogRepository           string
+	BlogToken                string
+	TCXLimit                 int64
+	ImportLegacy             bool
+	OpenSetup                bool
 }
 
 // ManagementFromEnv supports the standalone filesystem relay when DATABASE_URL is absent.
 func ManagementFromEnv(env func(string) string) (ManagementConfig, error) {
 	c := ManagementConfig{
 		DatabaseURL: env("DATABASE_URL"), Endpoint: env("S3_ENDPOINT"),
-		MCPPublicOrigin:      env("MCP_PUBLIC_ORIGIN"),
-		WorkoutEventsHost:    env("MCP_EVENTS_CALLBACK_HOST"),
-		WorkoutEventsEnabled: env("MCP_EVENTS_ENABLED") == "true",
-		MCP:                  mcpoauth.FromEnv(env),
-		Bucket:               env("S3_BUCKET"), Region: env("S3_REGION"), AccessKey: env("S3_ACCESS_KEY"),
+		MCPPublicOrigin:          env("MCP_PUBLIC_ORIGIN"),
+		WorkoutEventsHost:        env("MCP_EVENTS_CALLBACK_HOST"),
+		WorkoutEventsEnabled:     env("MCP_EVENTS_ENABLED") == "true",
+		WorkoutEventsAllowFakeIP: env("MCP_EVENTS_ALLOW_FAKE_IP") == "true",
+		MCP:                      mcpoauth.FromEnv(env),
+		Bucket:                   env("S3_BUCKET"), Region: env("S3_REGION"), AccessKey: env("S3_ACCESS_KEY"),
 		SecretKey: env("S3_SECRET_KEY"), Origin: env("ADMIN_ORIGIN"),
 		RPID: env("WEBAUTHN_RP_ID"), RPDisplayName: env("WEBAUTHN_RP_DISPLAY_NAME"), ActivityZone: env("ACTIVITY_TIME_ZONE"),
 		BootstrapToken: env("ADMIN_BOOTSTRAP_TOKEN"), TCXLimit: 64 * 1024 * 1024,
@@ -136,7 +138,7 @@ func newManaged(ctx context.Context, config Config, c ManagementConfig, logger *
 	}
 	var enqueue enqueueImport
 	if eventsEnabled {
-		s.events = &workoutEvents{db: db, binding: c.MCP.EventBinding(mcpOrigin), host: c.WorkoutEventsHost, client: workoutWebhookClient(), logger: logger}
+		s.events = &workoutEvents{db: db, binding: c.MCP.EventBinding(mcpOrigin), host: c.WorkoutEventsHost, client: workoutWebhookClient(c.WorkoutEventsAllowFakeIP), logger: logger}
 	}
 	if worker {
 		queue := managedImports{store: s, objects: objects, logger: logger, wake: make(chan struct{}, 1)}

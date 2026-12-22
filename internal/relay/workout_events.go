@@ -65,6 +65,7 @@ type workoutEvents struct {
 }
 
 var publicIPv6 = netip.MustParsePrefix("2000::/3")
+var fakeIPRange = netip.MustParsePrefix("198.18.0.0/15")
 
 var excludedCallbackIPs = []netip.Prefix{
 	netip.MustParsePrefix("100.64.0.0/10"),
@@ -85,12 +86,18 @@ func publicCallbackIP(ip netip.Addr) bool {
 	return ip.IsGlobalUnicast() && !ip.IsPrivate() && (ip.Is4() || publicIPv6.Contains(ip)) && !slices.ContainsFunc(excludedCallbackIPs, func(p netip.Prefix) bool { return p.Contains(ip) })
 }
 
-func workoutWebhookClient() *http.Client {
+// Fake-IP is an operator-specific exception for an explicitly trusted
+// transparent proxy using the benchmarking range, never RFC1918 or local IPs.
+func workoutCallbackIPAllowed(ip netip.Addr, allowFakeIP bool) bool {
+	return publicCallbackIP(ip) || (allowFakeIP && fakeIPRange.Contains(ip.Unmap()))
+}
+
+func workoutWebhookClient(allowFakeIP bool) *http.Client {
 	dialer := &net.Dialer{Timeout: 5 * time.Second}
 	transport := &http.Transport{
 		TLSHandshakeTimeout: 5 * time.Second,
 		IdleConnTimeout:     30 * time.Second,
-		DialContext:         workoutCallbackDial(net.DefaultResolver.LookupNetIP, dialer.DialContext),
+		DialContext:         workoutCallbackDial(net.DefaultResolver.LookupNetIP, dialer.DialContext, allowFakeIP),
 	}
 	return &http.Client{Transport: transport, Timeout: 10 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 }
@@ -128,7 +135,7 @@ func workoutCallbackOutcome(err error) string {
 	}
 }
 
-func workoutCallbackDial(lookup func(context.Context, string, string) ([]netip.Addr, error), dial func(context.Context, string, string) (net.Conn, error)) func(context.Context, string, string) (net.Conn, error) {
+func workoutCallbackDial(lookup func(context.Context, string, string) ([]netip.Addr, error), dial func(context.Context, string, string) (net.Conn, error), allowFakeIP bool) func(context.Context, string, string) (net.Conn, error) {
 	return func(ctx context.Context, network, address string) (net.Conn, error) {
 		host, port, err := net.SplitHostPort(address)
 		if err != nil {
@@ -142,7 +149,7 @@ func workoutCallbackDial(lookup func(context.Context, string, string) ([]netip.A
 			return nil, errCallbackNoAddresses
 		}
 		for _, ip := range ips {
-			if !publicCallbackIP(ip) {
+			if !workoutCallbackIPAllowed(ip, allowFakeIP) {
 				return nil, fmt.Errorf("%w: resolver returned %s", errCallbackNonPublic, ip)
 			}
 		}

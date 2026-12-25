@@ -22,7 +22,6 @@ import (
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/auth"
-	"github.com/orangeboyChen/health-activity-relay/internal/mcpoauth"
 	"github.com/orangeboyChen/health-activity-relay/internal/trainingmcp"
 )
 
@@ -53,7 +52,7 @@ func eventTestHandler(e workoutEvents) http.Handler {
 		if token != "synthetic" {
 			return nil, auth.ErrInvalidToken
 		}
-		return &auth.TokenInfo{UserID: e.binding, Expiration: time.Now().Add(time.Hour), Extra: map[string]any{"grant": "test-grant"}}, nil
+		return &auth.TokenInfo{UserID: e.binding, Expiration: time.Now().Add(time.Hour)}, nil
 	}, nil)(e.wrap(tools))
 }
 
@@ -272,9 +271,6 @@ func TestManagedWorkoutEventLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer closeDB()
-	if err := db.Create(&mcpoauth.Grant{Hash: "test-grant", Binding: "test-binding", Kind: "active", ExpiresAt: time.Now().Add(time.Hour)}).Error; err != nil {
-		t.Fatal(err)
-	}
 	var sent []string
 	var attempts []string
 	verifyCount := 0
@@ -365,12 +361,12 @@ func TestManagedWorkoutEventLifecycle(t *testing.T) {
 	if len(sent) != 2 || !strings.Contains(sent[1], `"kind":"run"`) {
 		t.Fatalf("missing run: %v", sent)
 	}
-	if err := db.Delete(&mcpoauth.Grant{Hash: "test-grant"}).Error; err != nil {
-		t.Fatal(err)
-	}
+	// A rotated key must not deliver the former credential’s subscriptions.
+	e.binding = "rotated-key"
+	restarted.binding = e.binding
 	ingest("revoked-run", "Running", now.Add(-3*time.Minute))
 	deliver(false)
-	if err := e.pruneSubscriptions(t.Context(), now); err != nil {
+	if err := e.pruneSubscriptions(t.Context(), now.Add(25*time.Hour)); err != nil {
 		t.Fatal(err)
 	}
 	var left int64
@@ -510,7 +506,7 @@ func TestWorkoutSubscriptionRejectsInvalidParameters(t *testing.T) {
 		`{"name":"workout.created","cursor":"not-implemented","delivery":{"mode":"webhook","url":"https://events.example.com/a"}}`,
 		`{"name":"workout.created","delivery":{"mode":"webhook","url":"https://events.example.com/a","secret":"invalid"}}`,
 	} {
-		if _, code, _ := e.request(t.Context(), "synthetic-grant", "events/subscribe", json.RawMessage(args)); code != -32602 {
+		if _, code, _ := e.request(t.Context(), e.binding, "events/subscribe", json.RawMessage(args)); code != -32602 {
 			t.Fatalf("got %d, want invalid parameters", code)
 		}
 	}
@@ -547,7 +543,7 @@ func TestWorkoutEventsCallbackHostIsOptional(t *testing.T) {
 	}
 }
 
-func TestWorkoutEventsEnablementStillRequiresManagedOAuth(t *testing.T) {
+func TestWorkoutEventsEnablementRequiresManagedAPIKey(t *testing.T) {
 	env := map[string]string{"MCP_EVENTS_ENABLED": "true"}
 	read := func(key string) string { return env[key] }
 	if _, err := ManagementFromEnv(read); err == nil || !strings.Contains(err.Error(), "DATABASE_URL") {
@@ -561,12 +557,10 @@ func TestWorkoutEventsEnablementStillRequiresManagedOAuth(t *testing.T) {
 	if err != nil || !management.WorkoutEventsEnabled || len(management.WorkoutEventsAllowedCIDRs) != 2 || management.WorkoutEventsHost != "" {
 		t.Fatalf("events flag not loaded: %v", err)
 	}
-	if _, _, err := newManaged(t.Context(), config, management, slog.Default(), false); err == nil || !strings.Contains(err.Error(), "events require OAuth") {
+	if _, _, err := newManaged(t.Context(), config, management, slog.Default(), false); err == nil || !strings.Contains(err.Error(), "MCP_BEARER_TOKEN") {
 		t.Fatalf("events accepted anonymous mode: %v", err)
 	}
-	fixture := newOAuthFixture(t)
-	management.MCP = fixture.config
-	management.MCPPublicOrigin = publicMCPOrigin
+	management.MCPBearerToken = "fixture-key"
 	management.WorkoutEventsHost = "https://invalid.example"
 	if _, _, err := newManaged(t.Context(), config, management, slog.Default(), false); err == nil || !strings.Contains(err.Error(), "exact HTTPS callback hostname") {
 		t.Fatalf("invalid optional host accepted: %v", err)

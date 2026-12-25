@@ -33,13 +33,12 @@ import (
 const workoutCreated = "workout.created"
 
 type workoutSubscription struct {
-	ID        string `gorm:"primaryKey"`
-	Binding   string
-	GrantHash string
-	URL       string
-	Secret    []byte
-	Kinds     string
-	Expires   time.Time
+	ID      string `gorm:"primaryKey"`
+	Binding string
+	URL     string
+	Secret  []byte
+	Kinds   string
+	Expires time.Time
 }
 
 func (workoutSubscription) TableName() string { return "relay_workout_subscriptions" }
@@ -254,7 +253,7 @@ func (w *eventResponse) WriteHeader(status int) { w.status = status }
 func (e workoutEvents) wrap(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		token := auth.TokenInfoFromContext(r.Context())
-		if r.Method != "POST" || token == nil || token.UserID != e.binding || r.Header.Get("Origin") != "" {
+		if r.Method != "POST" || r.Header.Get("Origin") != "" || token == nil || token.UserID != e.binding {
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -310,8 +309,7 @@ func (e workoutEvents) wrap(next http.Handler) http.Handler {
 				http.Error(w, "expected application/json", http.StatusUnsupportedMediaType)
 				return
 			}
-			grant, _ := token.Extra["grant"].(string)
-			result, code, reason := e.request(r.Context(), grant, rpc.Method, rpc.Params)
+			result, code, reason := e.request(r.Context(), token.UserID, rpc.Method, rpc.Params)
 			e.logDiscovery(r.Context(), rpc.Method, "rpc_code", code)
 			reply := map[string]any{"jsonrpc": "2.0", "id": rpc.ID}
 			if code == 0 {
@@ -337,13 +335,14 @@ func (e workoutEvents) logDiscovery(ctx context.Context, method string, fields .
 	}
 }
 
-func (e workoutEvents) request(ctx context.Context, grant, method string, raw json.RawMessage) (any, int, string) {
-	if grant == "" {
+func (e workoutEvents) request(ctx context.Context, credential, method string, raw json.RawMessage) (any, int, string) {
+	if credential == "" || credential != e.binding {
 		return nil, -32603, "Authentication required"
 	}
 	if method == "events/list" {
 		return workoutDefinition, 0, ""
 	}
+
 	var p workoutEventParams
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.DisallowUnknownFields()
@@ -352,7 +351,7 @@ func (e workoutEvents) request(ctx context.Context, grant, method string, raw js
 		return nil, -32602, "Invalid workout event parameters or callback"
 	}
 	kinds := strings.Join(p.Arguments.Kinds, ",")
-	sum := sha256.Sum256([]byte(strings.Join([]string{grant, workoutCreated, p.Delivery.URL, kinds}, "\x00")))
+	sum := sha256.Sum256([]byte(strings.Join([]string{credential, workoutCreated, p.Delivery.URL, kinds}, "\x00")))
 	id := "sub_" + hex.EncodeToString(sum[:])
 	if unsubscribe {
 		if e.db.WithContext(ctx).Delete(&workoutSubscription{ID: id}).Error != nil {
@@ -368,7 +367,7 @@ func (e workoutEvents) request(ctx context.Context, grant, method string, raw js
 	if p.TTL != nil && *p.TTL < ttl.Milliseconds() {
 		ttl = time.Duration(*p.TTL) * time.Millisecond
 	}
-	sub := workoutSubscription{ID: id, Binding: e.binding, GrantHash: grant, URL: p.Delivery.URL, Secret: secret, Kinds: kinds}
+	sub := workoutSubscription{ID: id, Binding: e.binding, URL: p.Delivery.URL, Secret: secret, Kinds: kinds}
 	var existing workoutSubscription
 	found := e.db.WithContext(ctx).Take(&existing, "id = ?", id).Error
 	if found != nil && !errors.Is(found, gorm.ErrRecordNotFound) {
@@ -416,7 +415,7 @@ var callbackDiagnosticCredential = regexp.MustCompile(`(?i)(whsec_[A-Za-z0-9_+/=
 // is retained at the truncation boundary. Strip known credential values even
 // if a remote error echoes them without the usual header/field name.
 func redactCallbackDetail(detail string, sub workoutSubscription, id, signature, challenge string) string {
-	values := []string{sub.URL, sub.ID, sub.GrantHash, id, signature, strings.TrimPrefix(signature, "v1,"), challenge}
+	values := []string{sub.URL, sub.ID, id, signature, strings.TrimPrefix(signature, "v1,"), challenge}
 	if len(sub.Secret) > 0 {
 		values = append(values, base64.StdEncoding.EncodeToString(sub.Secret), base64.RawStdEncoding.EncodeToString(sub.Secret),
 			base64.URLEncoding.EncodeToString(sub.Secret), base64.RawURLEncoding.EncodeToString(sub.Secret), hex.EncodeToString(sub.Secret))
@@ -541,7 +540,7 @@ func (e workoutEvents) post(ctx context.Context, sub workoutSubscription, id str
 }
 
 func (e workoutEvents) active(db *gorm.DB, now time.Time) *gorm.DB {
-	return db.Model(&workoutSubscription{}).Where("relay_workout_subscriptions.binding = ? AND expires > ? AND EXISTS (SELECT 1 FROM relay_mcp_grants g WHERE g.hash = relay_workout_subscriptions.grant_hash AND g.binding = relay_workout_subscriptions.binding AND g.kind = 'active' AND g.expires_at > ?)", e.binding, now, now)
+	return db.Model(&workoutSubscription{}).Where("relay_workout_subscriptions.binding = ? AND expires > ?", e.binding, now)
 }
 
 func (e workoutEvents) enqueue(tx *gorm.DB, item activity) error {
@@ -566,8 +565,7 @@ func (e workoutEvents) enqueue(tx *gorm.DB, item activity) error {
 }
 
 func (e workoutEvents) pruneSubscriptions(ctx context.Context, now time.Time) error {
-	return e.db.WithContext(ctx).Where("expires <= ? OR NOT EXISTS (SELECT 1 FROM relay_mcp_grants g WHERE g.hash = relay_workout_subscriptions.grant_hash AND g.binding = relay_workout_subscriptions.binding AND g.kind = 'active' AND g.expires_at > ?)", now, now).
-		Delete(&workoutSubscription{}).Error
+	return e.db.WithContext(ctx).Where("expires <= ?", now).Delete(&workoutSubscription{}).Error
 }
 
 func (e workoutEvents) run(ctx context.Context) {
@@ -602,7 +600,9 @@ func (e workoutEvents) deliver(ctx context.Context) (bool, error) {
 	err := e.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var row workoutDelivery
 		now := time.Now().UTC()
-		err := tx.Where("next_attempt <= ?", now).Order("next_attempt").Clauses(clause.Locking{Strength: "UPDATE", Options: "SKIP LOCKED"}).Take(&row).Error
+		err := tx.Where("next_attempt <= ?", now).
+			Where("NOT EXISTS (SELECT 1 FROM relay_workout_subscriptions s WHERE s.id = relay_workout_deliveries.subscription_id AND s.binding <> ?)", e.binding).
+			Order("next_attempt").Clauses(clause.Locking{Strength: "UPDATE", Options: "SKIP LOCKED"}).Take(&row).Error
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil
 		}

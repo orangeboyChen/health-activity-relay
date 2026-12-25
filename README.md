@@ -234,3 +234,38 @@ To publish a version, open **Actions → Release → Run workflow** on the defau
 Automatic bumps use the highest stable Git tag by semantic version, with `v0.0.0` as the starting point for a repository without a stable tag. Explicit pre-releases such as `v1.3.0-rc.1` get a GitHub pre-release and a GHCR image tagged `1.3.0-rc.1`.
 
 The workflow builds both architectures on native GitHub-hosted runners and smoke-tests each image by pulling its GHCR digest. It adds the multi-architecture version tag once both digests pass and uses GitHub's generated release notes for the release body.
+
+
+## MCP authentication sidecar
+
+Route the public MCP endpoint and its OAuth discovery, authorization, token
+and client registration endpoints to [mcp-auth-sidecar](https://github.com/orangeboyChen/mcp-auth-sidecar).
+Direct the sidecar upstream to this application's private `/mcp` endpoint.
+Keep any non-MCP routes on their existing handlers.
+
+Set `MCP_SIDECAR_UPSTREAM_TOKEN` to a fresh secret of 32 or more bearer
+characters and set the same value as `UPSTREAM_AUTH_TOKEN` on the sidecar.
+Choose a different secret for each service, separate from its API key.
+Set `MCP_SIDECAR_PRINCIPAL` to the exact escaped owner principal returned
+by the sidecar, for example `local:owner` for an explicitly configured local
+login. For OIDC the value is Go `url.PathEscape("oidc:" + issuer + "\n" + subject)`,
+using the configured OIDC issuer and its verified subject. The configured
+principal is the only OAuth identity that can use this service.
+
+Remove the native MCP `OAUTH_*` settings from the business container.
+Keep `MCP_BEARER_TOKEN` for existing direct API-key clients. If clients reach
+the service through the sidecar, use `Mcp-Api-Key` for that same key instead
+of an OAuth bearer token. OAuth metadata is served by the sidecar.
+
+Set `MCP_SIDECAR_GRANT_STATUS_URL` to the private status endpoint
+(for example, `http://127.0.0.1:8080/_sidecar/grant-status`) and set
+`MCP_SIDECAR_GRANT_STATUS_TOKEN` to the sidecar's independent
+`UPSTREAM_GRANT_STATUS_TOKEN`. These are required when workout events are enabled.
+
+Keep workout subscriptions, deliveries, S3 archive, PostgreSQL data, ingest/read tokens, admin login and health probes in their existing configuration. Enable workout events and keep the callback host and CIDR policy as before. The worker checks grant status immediately before the signed callback and defers queued deliveries when status is unavailable.
+
+Reauthorize the MCP connection after cutover. Recreate and verify OAuth event subscriptions for the new grant. The old native table
+`relay_mcp_grants` stays in the previous database for rollback. To roll back,
+restore the former OAuth routing and configuration with their prior database
+before reconnecting clients. For the shared database and cleanup sequence,
+see the sidecar deployment guide.

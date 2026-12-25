@@ -337,7 +337,7 @@ func TestStartIndexMigrationKeepsDuplicateOriginals(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := migratePostgres(t.Context(), db); err != nil {
+	if err := migratePostgres(t.Context(), db, true); err != nil {
 		t.Fatal(err)
 	}
 	var rows []relayActivityRow

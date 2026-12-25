@@ -84,6 +84,10 @@ func (relayPasskeyRow) TableName() string { return "relay_passkeys" }
 const relayStateID = 1
 
 func openPostgres(ctx context.Context, dsn string) (*gorm.DB, func(), error) {
+	return openPostgresWithNativeOAuth(ctx, dsn, true)
+}
+
+func openPostgresWithNativeOAuth(ctx context.Context, dsn string, nativeOAuth bool) (*gorm.DB, func(), error) {
 	config, err := pgx.ParseConfig(dsn)
 	if err != nil {
 		return nil, nil, errors.New("invalid PostgreSQL connection string in DATABASE_URL")
@@ -104,7 +108,7 @@ func openPostgres(ctx context.Context, dsn string) (*gorm.DB, func(), error) {
 		closeDB()
 		return nil, nil, fmt.Errorf("connect to the provisioned PostgreSQL database: %w", err)
 	}
-	if err := migratePostgres(ctx, db); err != nil {
+	if err := migratePostgres(ctx, db, nativeOAuth); err != nil {
 		closeDB()
 		return nil, nil, fmt.Errorf("migrate PostgreSQL: %w", err)
 	}
@@ -116,7 +120,7 @@ func lockRelayState(tx *gorm.DB) error {
 		Take(&relayStateRow{}, relayStateID).Error
 }
 
-func migratePostgres(ctx context.Context, db *gorm.DB) error {
+func migratePostgres(ctx context.Context, db *gorm.DB, nativeOAuth bool) error {
 	db = db.WithContext(ctx)
 	migrator := db.Migrator()
 	if !migrator.HasTable(&relayStateRow{}) {
@@ -132,7 +136,11 @@ func migratePostgres(ctx context.Context, db *gorm.DB) error {
 		if err := lockRelayState(tx); err != nil {
 			return err
 		}
-		if err := tx.AutoMigrate(&relayStateRow{}, &relayActivityRow{}, &relayOriginalRow{}, &relaySourceRow{}, &relayPasskeyRow{}, &relayImportJob{}, &relayArchiveDeletion{}, &relayOriginalReplay{}, &relayBlogDeployRequest{}, &mcpoauth.Grant{}, &workoutSubscription{}, &workoutDelivery{}); err != nil {
+		models := []any{&relayStateRow{}, &relayActivityRow{}, &relayOriginalRow{}, &relaySourceRow{}, &relayPasskeyRow{}, &relayImportJob{}, &relayArchiveDeletion{}, &relayOriginalReplay{}, &relayBlogDeployRequest{}, &workoutSubscription{}, &workoutDelivery{}}
+		if nativeOAuth {
+			models = append(models, &mcpoauth.Grant{})
+		}
+		if err := tx.AutoMigrate(models...); err != nil {
 			return err
 		}
 		if tx.Migrator().HasIndex(&relayActivityRow{}, "relay_activity_started") {

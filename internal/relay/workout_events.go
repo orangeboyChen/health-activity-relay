@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/auth"
+	"github.com/orangeboyChen/health-activity-relay/internal/mcpsidecar"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
@@ -57,11 +58,12 @@ type workoutDelivery struct {
 func (workoutDelivery) TableName() string { return "relay_workout_deliveries" }
 
 type workoutEvents struct {
-	db      *gorm.DB
-	binding string
-	host    string
-	client  *http.Client
-	logger  *slog.Logger
+	db         *gorm.DB
+	binding    string
+	host       string
+	client     *http.Client
+	logger     *slog.Logger
+	grantCheck func(context.Context, string) (bool, error)
 }
 
 var publicIPv6 = netip.MustParsePrefix("2000::/3")
@@ -254,7 +256,9 @@ func (w *eventResponse) WriteHeader(status int) { w.status = status }
 func (e workoutEvents) wrap(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		token := auth.TokenInfoFromContext(r.Context())
-		if r.Method != "POST" || token == nil || token.UserID != e.binding || r.Header.Get("Origin") != "" {
+		sidecarGrant := mcpsidecar.GrantFromContext(r.Context())
+		if r.Method != "POST" || r.Header.Get("Origin") != "" ||
+			(sidecarGrant == "" && (token == nil || token.UserID != e.binding)) {
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -310,7 +314,10 @@ func (e workoutEvents) wrap(next http.Handler) http.Handler {
 				http.Error(w, "expected application/json", http.StatusUnsupportedMediaType)
 				return
 			}
-			grant, _ := token.Extra["grant"].(string)
+			grant := sidecarGrant
+			if grant == "" {
+				grant, _ = token.Extra["grant"].(string)
+			}
 			result, code, reason := e.request(r.Context(), grant, rpc.Method, rpc.Params)
 			e.logDiscovery(r.Context(), rpc.Method, "rpc_code", code)
 			reply := map[string]any{"jsonrpc": "2.0", "id": rpc.ID}
@@ -343,6 +350,15 @@ func (e workoutEvents) request(ctx context.Context, grant, method string, raw js
 	}
 	if method == "events/list" {
 		return workoutDefinition, 0, ""
+	}
+	if e.grantCheck != nil {
+		active, err := e.grantCheck(ctx, grant)
+		if err != nil {
+			return nil, -32603, "Grant status unavailable"
+		}
+		if !active {
+			return nil, -32603, "Authentication required"
+		}
 	}
 	var p workoutEventParams
 	decoder := json.NewDecoder(bytes.NewReader(raw))
@@ -541,7 +557,11 @@ func (e workoutEvents) post(ctx context.Context, sub workoutSubscription, id str
 }
 
 func (e workoutEvents) active(db *gorm.DB, now time.Time) *gorm.DB {
-	return db.Model(&workoutSubscription{}).Where("relay_workout_subscriptions.binding = ? AND expires > ? AND EXISTS (SELECT 1 FROM relay_mcp_grants g WHERE g.hash = relay_workout_subscriptions.grant_hash AND g.binding = relay_workout_subscriptions.binding AND g.kind = 'active' AND g.expires_at > ?)", e.binding, now, now)
+	active := db.Model(&workoutSubscription{}).Where("relay_workout_subscriptions.binding = ? AND expires > ?", e.binding, now)
+	if e.grantCheck != nil {
+		return active
+	}
+	return active.Where("EXISTS (SELECT 1 FROM relay_mcp_grants g WHERE g.hash = relay_workout_subscriptions.grant_hash AND g.binding = relay_workout_subscriptions.binding AND g.kind = 'active' AND g.expires_at > ?)", now)
 }
 
 func (e workoutEvents) enqueue(tx *gorm.DB, item activity) error {
@@ -566,7 +586,11 @@ func (e workoutEvents) enqueue(tx *gorm.DB, item activity) error {
 }
 
 func (e workoutEvents) pruneSubscriptions(ctx context.Context, now time.Time) error {
-	return e.db.WithContext(ctx).Where("expires <= ? OR NOT EXISTS (SELECT 1 FROM relay_mcp_grants g WHERE g.hash = relay_workout_subscriptions.grant_hash AND g.binding = relay_workout_subscriptions.binding AND g.kind = 'active' AND g.expires_at > ?)", now, now).
+	subscriptions := e.db.WithContext(ctx).Where("binding = ?", e.binding)
+	if e.grantCheck != nil {
+		return subscriptions.Where("expires <= ?", now).Delete(&workoutSubscription{}).Error
+	}
+	return subscriptions.Where("(expires <= ? OR NOT EXISTS (SELECT 1 FROM relay_mcp_grants g WHERE g.hash = relay_workout_subscriptions.grant_hash AND g.binding = relay_workout_subscriptions.binding AND g.kind = 'active' AND g.expires_at > ?))", now, now).
 		Delete(&workoutSubscription{}).Error
 }
 
@@ -602,7 +626,9 @@ func (e workoutEvents) deliver(ctx context.Context) (bool, error) {
 	err := e.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var row workoutDelivery
 		now := time.Now().UTC()
-		err := tx.Where("next_attempt <= ?", now).Order("next_attempt").Clauses(clause.Locking{Strength: "UPDATE", Options: "SKIP LOCKED"}).Take(&row).Error
+		err := tx.Where("next_attempt <= ?", now).
+			Where("NOT EXISTS (SELECT 1 FROM relay_workout_subscriptions s WHERE s.id = relay_workout_deliveries.subscription_id AND s.binding <> ?)", e.binding).
+			Order("next_attempt").Clauses(clause.Locking{Strength: "UPDATE", Options: "SKIP LOCKED"}).Take(&row).Error
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil
 		}
@@ -624,6 +650,17 @@ func (e workoutEvents) deliver(ctx context.Context) (bool, error) {
 		}
 		if !exists {
 			return tx.Delete(&row).Error
+		}
+		if e.grantCheck != nil {
+			active, err := e.grantCheck(ctx, sub.GrantHash)
+			if err != nil {
+				// Preserve the queued delivery during a status outage and let
+				// the worker service other subscriptions before retrying.
+				return tx.Model(&row).Update("next_attempt", now.Add(time.Minute)).Error
+			}
+			if !active {
+				return tx.Delete(&row).Error
+			}
 		}
 		body, _ := json.Marshal(map[string]any{"eventId": row.EventID, "name": workoutCreated, "timestamp": row.Occurred, "data": map[string]string{"activity_id": row.ActivityID, "kind": row.Kind}, "cursor": nil})
 		start := time.Now()

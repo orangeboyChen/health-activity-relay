@@ -77,65 +77,12 @@ PostgreSQL stores normalized activities, source links and passkey records. RustF
 
 ## Connect an MCP client for training analysis
 
-In managed mode, `/mcp` serves Streamable HTTP. **Without `MCP_BEARER_TOKEN`
-or OAuth configured, anyone who can reach this endpoint can read private workouts,
-including hidden activities, heart rate and precise GPS coordinates.**
-Restrict anonymous access to trusted networks. The legacy filesystem mode
-does not serve MCP. Ingest, public feed and admin access controls are unchanged.
-
-For clients that support a static credential, set `MCP_BEARER_TOKEN` to a
-dedicated, randomly generated secret. Connect to `https://your-relay.example/mcp`
-using Streamable HTTP and send the secret in the `Authorization: Bearer <token>`
-header. The token grants access to the private workout tools and can be used
-alongside OAuth. Workout event subscriptions require an OAuth grant. To rotate
-the static token, update the secret on both ends and restart Relay.
-
-For ChatGPT, [configure OAuth with an OpenID Connect provider](deploy/mcp-oauth/README.md).
-For a tunnel, set `MCP_PUBLIC_ORIGIN` to the external HTTPS origin and update
-the provider callback. In ChatGPT, add `https://your-relay.example/mcp`, select
-OAuth and Client ID Metadata Document (CIMD), and leave default scopes empty.
-
-| Tool | Inputs and result |
-| --- | --- |
-| `search_activities` | Filter by `kinds`, `source`, `date_from`, `date_to`, and optional min/max distance or duration. Pass `next_cursor` as `cursor` to continue with the same filters. Hidden and below-publication-threshold activities are included. |
-| `get_activity` | Pass an `activity_id` to read the summary and available recorded timing, heart rate, average cadence, total steps, active energy, Apple effort score, and detailed splits and segments. |
-| `get_activity_series` | Pass an `activity_id` to read separately timestamped `positions`, `heart_rate`, and `step_count` samples. Optionally set `axis` (`elapsed_s` or `distance_m`), `from` (inclusive), `to` (exclusive), and `step` in axis units. A positive step keeps the first position and heart-rate sample and sums step counts in each occupied bucket. Use `include_gps: true` to return coordinates, horizontal accuracy, and their reference system. Pass `next_offset` as `offset` with otherwise identical arguments to read up to 250 more samples per stream. |
-
-Search dates use `YYYY-MM-DD` in Asia/Shanghai with an inclusive start and an
-exclusive end. Distances, elevations and accuracies are in meters, time values
-are in seconds, speed is in meters per second, cadence is in steps per minute,
-active energy is in kilojoules, and heart rate is in bpm. The streams share a workout start
-and preserve their own sample times. No heart rate is fabricated between
-measurements. In distance mode a heart-rate sample needs a known distance at
-its time or two nearby distance samples to locate it. `distance_source`
-identifies device measurements or a GPS estimate. Unavailable sample fields
-are null or omitted. When coordinates are returned, `coordinate_system` is
-`wgs84` for Health Auto Export routes and `unknown` for TCX routes. The relay
-keeps the original coordinates. Step-count buckets include the number of recorded
-samples. Missing buckets are omitted. Recorded metrics are available when supplied
-by the linked export. Tagged Zepp Life TCX exports can provide recorded cadence
-in their trackpoints.
-
-For hill analysis, request a `distance_m` range and compare the altitude profile
-with the heart-rate samples at their matching distances. Heart-rate values
-retain their measured timestamps. The relay only estimates which distance
-corresponds to a measurement when nearby distance points are available. Use
-recorded speeds or split pace together with step counts to compare stride
-patterns and pacing between segments.
-
-The tools read existing Health Auto Export JSON and TCX originals on demand,
-so archived workouts can be queried without a reimport. When there are multiple
-linked exports the owning source is preferred. Pass `source` to choose a linked
-alternative. A workout can still be found by search if its archive is unavailable.
-The client can use these measurements to compute training metrics.
-
-### Notify ChatGPT when a workout is saved
-
-Managed Relay can advertise the optional `workout.created` [MCP event](https://developers.openai.com/plugins/build/mcp-events) on the same OAuth-protected Streamable HTTP endpoint as the Workout tools, via both legacy `initialize` and MCP 2.0 `server/discover` negotiation. Enable it with `MCP_EVENTS_ENABLED=true`. ChatGPT supplies the callback URL during subscription; nothing needs to be copied into the Relay config. Relay verifies the callback with a signed challenge, requires public HTTPS on the default port, and blocks redirects and non-public addresses on every new connection by default. For trusted routing exceptions, set `MCP_EVENTS_ALLOWED_CIDRS` to a comma-separated list of additional IPv4 or IPv6 CIDRs. For example, a transparent proxy using Fake-IP DNS may require `MCP_EVENTS_ALLOWED_CIDRS=198.18.0.0/15`; multiple CIDRs can be supplied with commas. Only configure ranges whose routing you trust. Empty defaults to public destinations only; malformed CIDRs produce a startup configuration error. TLS hostname verification and the normal policy for all other addresses remain in place, and redirects are never followed. For callback verification or delivery failures, look for `MCP workout event callback` logs with a phase, redacted outcome, HTTP status (0 means no HTTP response), and duration, with bounded redacted error details for failed callbacks; raw response bodies, URLs, secrets, challenge contents and workout identifiers are not logged. Anonymous MCP and standalone filesystem mode cannot serve subscriptions. If you want to voluntarily restrict callbacks further, set `MCP_EVENTS_CALLBACK_HOST` to one exact hostname (no scheme, port, wildcard, or path). An existing hostname-only configuration still enables events.
-
-After enabling the feature in a test deployment, rescan the Workout plugin and request a subscription in ChatGPT. Omit the `kinds` filter to receive every supported workout type, or pass a list such as `["run", "strength"]`. The payload carries only `activity_id` and `kind`; use `get_activity` or `get_activity_series` for details. GPS remains opt-in. Use a synthetic workout first and confirm that ChatGPT both wakes and reads it before enabling real activity notifications.
-
-A newly inserted workout must have started in the past 48 hours (with up to 10 minutes of clock skew); archival backfills, duplicate uploads, and changes to existing records do not notify. Delivery is queued in the same PostgreSQL transaction as the import, requires an active OAuth grant, and retries transient failures without changing event IDs. The event does not offer replay; delivery can occur more than once, so consumers should deduplicate by event ID. The scheduled upload from Health Auto Export still determines when Relay first sees the workout. PostgreSQL holds callback signing secrets; protect database access and backups accordingly.
+In managed mode, `/mcp` serves Streamable HTTP. Set `MCP_BEARER_TOKEN` to a dedicated API key to use the managed MCP
+endpoint. Send it as `Authorization: Bearer <token>` to `/mcp`. Keep this key
+separate from ingest, read and administrator credentials. Use HTTPS for remote
+connections. Workout subscriptions belong to the API key that created them.
+After rotating the key on all replicas, create fresh subscriptions with the
+new key.
 
 ## Configure Health Auto Export
 
@@ -154,7 +101,7 @@ The app's background execution depends on iOS. In managed mode with the GitHub s
 | --- | --- | --- |
 | `POST /ingest` | Ingest token | `202` after durably queuing a Workouts document |
 | `GET /activities.json` | Read token | Filtered export as `{ "updatedAt": ..., "activities": [...] }` |
-| `POST /mcp` | Static bearer token, OAuth access token, or anonymous when neither is configured | Read-only private training tools in managed mode |
+| `POST /mcp` | Bearer API key | Read-only private training tools in managed mode |
 | `GET /healthz` | None | `204` when the server is ready |
 
 The blog feed publishes activity IDs, sport kinds, distances in kilometers, durations in minutes, and GPS points in `[longitude, latitude]` order. It includes optional metrics, place labels, and device names used by the blog, when supplied by the original export. An activity tagged in the admin page includes a `race` object with `name` and an optional `url`. The date is a calendar day in Asia/Shanghai, and the `dayOrder` ordinal starts at 1 for the earliest published activity each day. The feed omits start times, original activity IDs, and upload timestamps. Public IDs are derived with the private ingest key. Rotating that key changes the URLs of previously published activities.
@@ -234,38 +181,3 @@ To publish a version, open **Actions → Release → Run workflow** on the defau
 Automatic bumps use the highest stable Git tag by semantic version, with `v0.0.0` as the starting point for a repository without a stable tag. Explicit pre-releases such as `v1.3.0-rc.1` get a GitHub pre-release and a GHCR image tagged `1.3.0-rc.1`.
 
 The workflow builds both architectures on native GitHub-hosted runners and smoke-tests each image by pulling its GHCR digest. It adds the multi-architecture version tag once both digests pass and uses GitHub's generated release notes for the release body.
-
-
-## MCP authentication sidecar
-
-Route the public MCP endpoint and its OAuth discovery, authorization, token
-and client registration endpoints to [mcp-auth-sidecar](https://github.com/orangeboyChen/mcp-auth-sidecar).
-Direct the sidecar upstream to this application's private `/mcp` endpoint.
-Keep any non-MCP routes on their existing handlers.
-
-Set `MCP_SIDECAR_UPSTREAM_TOKEN` to a fresh secret of 32 or more bearer
-characters and set the same value as `UPSTREAM_AUTH_TOKEN` on the sidecar.
-Choose a different secret for each service, separate from its API key.
-Set `MCP_SIDECAR_PRINCIPAL` to the exact escaped owner principal returned
-by the sidecar, for example `local:owner` for an explicitly configured local
-login. For OIDC the value is Go `url.PathEscape("oidc:" + issuer + "\n" + subject)`,
-using the configured OIDC issuer and its verified subject. The configured
-principal is the only OAuth identity that can use this service.
-
-Remove the native MCP `OAUTH_*` settings from the business container.
-Keep `MCP_BEARER_TOKEN` for existing direct API-key clients. If clients reach
-the service through the sidecar, use `Mcp-Api-Key` for that same key instead
-of an OAuth bearer token. OAuth metadata is served by the sidecar.
-
-Set `MCP_SIDECAR_GRANT_STATUS_URL` to the private status endpoint
-(for example, `http://127.0.0.1:8080/_sidecar/grant-status`) and set
-`MCP_SIDECAR_GRANT_STATUS_TOKEN` to the sidecar's independent
-`UPSTREAM_GRANT_STATUS_TOKEN`. These are required when workout events are enabled.
-
-Keep workout subscriptions, deliveries, S3 archive, PostgreSQL data, ingest/read tokens, admin login and health probes in their existing configuration. Enable workout events and keep the callback host and CIDR policy as before. The worker checks grant status immediately before the signed callback and defers queued deliveries when status is unavailable.
-
-Reauthorize the MCP connection after cutover. Recreate and verify OAuth event subscriptions for the new grant. The old native table
-`relay_mcp_grants` stays in the previous database for rollback. To roll back,
-restore the former OAuth routing and configuration with their prior database
-before reconnecting clients. For the shared database and cleanup sequence,
-see the sidecar deployment guide.

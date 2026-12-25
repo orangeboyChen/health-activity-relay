@@ -289,9 +289,7 @@ func TestTrainingTCXAndPaging(t *testing.T) {
 
 func TestManagedTrainingQueries(t *testing.T) {
 	config, management, _ := managedForTest(t)
-	fixture := newOAuthFixture(t)
-	management.MCP = fixture.config
-	management.MCPPublicOrigin = publicMCPOrigin
+	management.MCPBearerToken = "fixture-training-api-key"
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	handler, closeDB, err := newManaged(t.Context(), config, management, logger, false)
 	if err != nil {
@@ -315,7 +313,7 @@ func TestManagedTrainingQueries(t *testing.T) {
 		t.Fatal(err)
 	}
 	tcxID := seedArchivedTCX(t, store, original{Name: "training.tcx", Data: []byte(tcxTrainingFixture)})
-	session := trainingClient(t, handler, fixture.login(handler))
+	session := trainingClient(t, handler, management.MCPBearerToken)
 	input := trainingmcp.SearchInput{Kinds: []string{"run"}, Source: "health", From: "2025-04-02", To: "2025-04-04", MinDistance: 999, MinDuration: 300, Limit: 1}
 	page := callTraining[trainingmcp.Page](t, session, "search_activities", input)
 	if len(page.Activities) != 1 || page.Activities[0].ID != "private-short-run" || page.NextCursor == "" {
@@ -363,7 +361,7 @@ func TestManagedTrainingQueries(t *testing.T) {
 func TestTrainingMCPConfigurationAndInputErrors(t *testing.T) {
 	values := map[string]string{"MCP_READ_TOKEN": "retired-static-token"}
 	env := func(key string) string { return values[key] }
-	if c, err := ManagementFromEnv(env); err != nil || c.MCP.Enabled() {
+	if c, err := ManagementFromEnv(env); err != nil || c.MCPBearerToken != "" {
 		t.Fatal("legacy token should have no effect")
 	}
 	values["MCP_BEARER_TOKEN"] = "fixture-static-bearer"
@@ -371,22 +369,8 @@ func TestTrainingMCPConfigurationAndInputErrors(t *testing.T) {
 		t.Fatalf("filesystem mode accepted a static MCP token: %v", err)
 	}
 	values["DATABASE_URL"] = "postgres"
-	if c, err := ManagementFromEnv(env); err != nil || c.MCP.Enabled() || c.MCP.BearerToken != values["MCP_BEARER_TOKEN"] {
+	if c, err := ManagementFromEnv(env); err != nil || c.MCPBearerToken != values["MCP_BEARER_TOKEN"] {
 		t.Fatalf("managed mode failed to load a static MCP token: %v", err)
-	}
-	delete(values, "DATABASE_URL")
-	delete(values, "MCP_BEARER_TOKEN")
-	values["OAUTH_CLIENT_ID"] = "test"
-	if _, err := ManagementFromEnv(env); err == nil {
-		t.Fatal("filesystem mode silently accepted MCP configuration")
-	}
-	values["DATABASE_URL"] = "postgres"
-	c, err := ManagementFromEnv(env)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, _, err := newManaged(t.Context(), testConfig(t), c, slog.Default(), false); err == nil || !strings.Contains(err.Error(), "OAUTH_ALLOWED_EMAIL") {
-		t.Fatalf("expected incomplete OAuth configuration error: %v", err)
 	}
 	for _, input := range []trainingmcp.SearchInput{{Source: "unknown"}, {Limit: 101}, {From: "2025-04-03", To: "2025-04-02"}, {Cursor: "broken"}, {MinDistance: -1}} {
 		if !errors.Is(input.Validate(), trainingmcp.ErrInvalidQuery) {

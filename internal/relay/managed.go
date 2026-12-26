@@ -21,7 +21,6 @@ import (
 	"github.com/minio/minio-go/v7"
 	"github.com/minio/minio-go/v7/pkg/credentials"
 	"github.com/modelcontextprotocol/go-sdk/auth"
-	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/orangeboyChen/health-activity-relay/internal/trainingmcp"
 )
 
@@ -37,7 +36,6 @@ type ManagementConfig struct {
 	RPDisplayName             string
 	ActivityZone              string
 	MCPBearerToken            string
-	MCPAdminActionsEnabled    bool
 	WorkoutEventsHost         string
 	WorkoutEventsEnabled      bool
 	WorkoutEventsAllowedCIDRs []netip.Prefix
@@ -66,15 +64,6 @@ func ManagementFromEnv(env func(string) string) (ManagementConfig, error) {
 	c.WorkoutEventsAllowedCIDRs, err = parseWorkoutCallbackCIDRs(env("MCP_EVENTS_ALLOWED_CIDRS"))
 	if err != nil {
 		return c, err
-	}
-	if raw := env("MCP_ADMIN_ACTIONS_ENABLED"); raw != "" {
-		c.MCPAdminActionsEnabled, err = strconv.ParseBool(raw)
-		if err != nil {
-			return c, errors.New("MCP_ADMIN_ACTIONS_ENABLED must be true or false")
-		}
-	}
-	if c.MCPAdminActionsEnabled && (c.DatabaseURL == "" || c.MCPBearerToken == "") {
-		return c, errors.New("MCP admin actions require managed storage and MCP_BEARER_TOKEN")
 	}
 	if c.DatabaseURL == "" {
 		if c.WorkoutEventsHost != "" || c.WorkoutEventsEnabled {
@@ -119,9 +108,6 @@ func newManaged(ctx context.Context, config Config, c ManagementConfig, logger *
 	}
 	if c.BootstrapToken != "" && (c.BootstrapToken == config.IngestToken || c.BootstrapToken == config.ReadToken) {
 		return nil, nil, errors.New("the administrator setup token must be different from the relay API tokens")
-	}
-	if c.MCPAdminActionsEnabled && (c.DatabaseURL == "" || c.MCPBearerToken == "") {
-		return nil, nil, errors.New("MCP admin actions require managed storage and MCP_BEARER_TOKEN")
 	}
 	eventsEnabled := c.WorkoutEventsEnabled || c.WorkoutEventsHost != ""
 	if eventsEnabled && c.MCPBearerToken == "" {
@@ -194,19 +180,15 @@ func newManaged(ctx context.Context, config Config, c ManagementConfig, logger *
 	}
 	mux := relayMux(config, logger, s, enqueue)
 	admin.mount(mux)
-	var register []func(*mcp.Server)
-	if c.MCPAdminActionsEnabled {
-		actions := mcpAdminActions{store: s, blog: admin.blog}
-		register = append(register, actions.register)
-	}
-	mountMCP(mux, trainingMCPStore{s, config.MaxBodyBytes, c.TCXLimit}, logger, s.events, c.MCPBearerToken, register...)
+	actions := mcpAdminActions{store: s, blog: admin.blog}
+	mountMCP(mux, trainingMCPStore{s, config.MaxBodyBytes, c.TCXLimit}, logger, s.events, c.MCPBearerToken, actions)
 	return mux, closeDB, nil
 }
 
-func mountMCP(mux *http.ServeMux, store trainingmcp.Repository, logger *slog.Logger, events *workoutEvents, token string, register ...func(*mcp.Server)) {
+func mountMCP(mux *http.ServeMux, store trainingmcp.Repository, logger *slog.Logger, events *workoutEvents, token string, actions mcpAdminActions) {
 	mcpKey := sha256.Sum256([]byte(token))
 	binding := hex.EncodeToString(mcpKey[:])
-	trainingHandler := trainingmcp.NewHandler(store, logger, register...)
+	trainingHandler := trainingmcp.NewHandler(store, logger, actions.register)
 	if events != nil {
 		trainingHandler = events.wrap(trainingHandler)
 	}

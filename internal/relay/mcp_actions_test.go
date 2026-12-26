@@ -17,19 +17,13 @@ import (
 
 const actionTestToken = "example-relay-mcp-key"
 
-func checkMCPActionTools(t *testing.T, session *mcp.ClientSession, wantRace, wantBuild bool) {
+func checkMCPActionTools(t *testing.T, session *mcp.ClientSession) {
 	t.Helper()
 	list, err := session.ListTools(t.Context(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	count := 3
-	if wantRace {
-		count++
-	}
-	if wantBuild {
-		count++
-	}
+	const count = 5
 	if len(list.Tools) != count {
 		t.Fatalf("got %d tools, want %d", len(list.Tools), count)
 	}
@@ -46,7 +40,7 @@ func checkMCPActionTools(t *testing.T, session *mcp.ClientSession, wantRace, wan
 			}
 		}
 	}
-	if found["update_activity_race"] != wantRace || found["build_blog"] != wantBuild {
+	if !found["update_activity_race"] || !found["build_blog"] {
 		t.Fatalf("unexpected admin tools: %v", found)
 	}
 }
@@ -94,7 +88,6 @@ func concurrentActions(t *testing.T, session *mcp.ClientSession, tool string, ar
 func TestManagedMCPRaceUpdate(t *testing.T) {
 	cfg, management, _ := managedForTest(t)
 	management.MCPBearerToken = actionTestToken
-	management.MCPAdminActionsEnabled = true
 	h, closeDB, err := newManagedTest(t.Context(), cfg, management, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	if err != nil {
 		t.Fatal(err)
@@ -135,7 +128,8 @@ func TestManagedMCPRaceUpdate(t *testing.T) {
 	}
 
 	session := trainingClient(t, h, actionTestToken)
-	checkMCPActionTools(t, session, true, false)
+	checkMCPActionTools(t, session)
+	checkMCPActionError(t, session, "build_blog", struct{}{}, "blog build is unavailable")
 	for _, input := range []struct {
 		args map[string]any
 		msg  string
@@ -230,7 +224,7 @@ func TestMCPBlogBuild(t *testing.T) {
 	admin.blog.api = github.URL + "/actions/"
 	mux := http.NewServeMux()
 	admin.mount(mux)
-	mountMCP(mux, mockTrainingRepository{}, logger, nil, actionTestToken, (mcpAdminActions{blog: admin.blog}).register)
+	mountMCP(mux, mockTrainingRepository{}, logger, nil, actionTestToken, mcpAdminActions{blog: admin.blog})
 	req := httptest.NewRequest(http.MethodPost, adminOrigin+"/admin/api/blog-deploy", nil)
 	req.Header.Set("Origin", adminOrigin)
 	req.Header.Set("Authorization", "Bearer "+actionTestToken)
@@ -241,7 +235,7 @@ func TestMCPBlogBuild(t *testing.T) {
 	}
 
 	session := trainingClient(t, mux, actionTestToken)
-	checkMCPActionTools(t, session, true, true)
+	checkMCPActionTools(t, session)
 	checkMCPActionError(t, session, "build_blog", map[string]string{"ref": "other"}, "ref")
 	if dispatches.Load() != 0 {
 		t.Fatal("an invalid request dispatched a build")
@@ -277,26 +271,20 @@ func TestMCPBlogBuild(t *testing.T) {
 	}
 }
 
-func TestMCPAdminActionsConfiguration(t *testing.T) {
-	env := map[string]string{"MCP_ADMIN_ACTIONS_ENABLED": "true"}
-	value := func(key string) string { return env[key] }
-	if _, err := ManagementFromEnv(value); err == nil {
-		t.Fatal("admin actions enabled without managed mode")
-	}
-	env["DATABASE_URL"] = "postgres://example"
-	if _, err := ManagementFromEnv(value); err == nil {
-		t.Fatal("admin actions enabled without a dedicated MCP key")
-	}
-	env["MCP_BEARER_TOKEN"] = actionTestToken
-	if config, err := ManagementFromEnv(value); err != nil || !config.MCPAdminActionsEnabled {
-		t.Fatalf("could not enable admin actions: %v", err)
-	}
-	env["MCP_ADMIN_ACTIONS_ENABLED"] = "invalid"
-	if _, err := ManagementFromEnv(value); err == nil {
-		t.Fatal("invalid admin actions configuration accepted")
-	}
-
+func TestMCPAdminActionsRequireBearerKey(t *testing.T) {
 	mux := http.NewServeMux()
-	mountMCP(mux, mockTrainingRepository{}, slog.Default(), nil, actionTestToken)
-	checkMCPActionTools(t, trainingClient(t, mux, actionTestToken), false, false)
+	mountMCP(mux, mockTrainingRepository{}, slog.Default(), nil, "", mcpAdminActions{})
+	for _, key := range []string{"", actionTestToken} {
+		r := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"build_blog","arguments":{}}}`))
+		r.Header.Set("Content-Type", "application/json")
+		r.Header.Set("Accept", "application/json, text/event-stream")
+		if key != "" {
+			r.Header.Set("Authorization", "Bearer "+key)
+		}
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, r)
+		if w.Code != http.StatusUnauthorized {
+			t.Fatalf("MCP without a configured key returned %d, want %d", w.Code, http.StatusUnauthorized)
+		}
+	}
 }

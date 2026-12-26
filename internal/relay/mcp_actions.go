@@ -43,16 +43,14 @@ type mcpAdminActions struct {
 
 func (a mcpAdminActions) register(server *mcp.Server) {
 	destructive, openWorld, closedWorld := true, true, false
-	if a.blog != nil {
-		mcp.AddTool(server, &mcp.Tool{
-			Name:        "build_blog",
-			Description: "Run the configured Pages build or return an already active GitHub Actions run. Use the run URL to check progress and the final outcome.",
-			Annotations: &mcp.ToolAnnotations{DestructiveHint: &destructive, OpenWorldHint: &openWorld},
-		}, func(ctx context.Context, _ *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, *blogBuildResult, error) {
-			result, err := a.blog.buildBlog(ctx)
-			return nil, result, err
-		})
-	}
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "build_blog",
+		Description: "Build the blog using the same workflow as the Relay admin. If a GitHub Actions run is already active, return its link.",
+		Annotations: &mcp.ToolAnnotations{DestructiveHint: &destructive, OpenWorldHint: &openWorld},
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, *blogBuildResult, error) {
+		result, err := a.blog.buildBlog(ctx)
+		return nil, result, err
+	})
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "update_activity_race",
 		Description: "Update the race name or race link of one activity and return the saved values. Race details can appear in the blog feed. To remove a race with a link, supply empty strings for both fields.",
@@ -85,6 +83,9 @@ func (a mcpAdminActions) updateRace(ctx context.Context, in raceUpdateInput) (*r
 }
 
 func (b *blogDeployment) buildBlog(ctx context.Context) (*blogBuildResult, error) {
+	if b == nil {
+		return nil, errors.New("blog build is unavailable")
+	}
 	id, dispatched, err := b.findOrDispatch(ctx, true)
 	if errors.Is(err, errBlogDispatchUnconfirmed) {
 		return &blogBuildResult{

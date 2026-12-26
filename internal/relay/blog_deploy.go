@@ -158,6 +158,10 @@ func (b *blogDeployment) findOrDispatch(ctx context.Context, deploy bool) (int64
 	return 0, false, err
 }
 
+func (b *blogDeployment) runURL(id int64) string {
+	return "https://github.com/" + b.repo + "/actions/runs/" + strconv.FormatInt(id, 10)
+}
+
 func (a *adminService) blogDeploy(w http.ResponseWriter, r *http.Request) {
 	if !a.keys.signedIn(r) {
 		http.Error(w, "sign in with your passkey", http.StatusUnauthorized)
@@ -175,7 +179,7 @@ func (a *adminService) blogDeploy(w http.ResponseWriter, r *http.Request) {
 	}
 	var runURL *string
 	if id > 0 {
-		link := "https://github.com/" + a.blog.repo + "/actions/runs/" + strconv.FormatInt(id, 10)
+		link := a.blog.runURL(id)
 		runURL = &link
 	}
 	writeJSON(w, map[string]*string{"runURL": runURL})

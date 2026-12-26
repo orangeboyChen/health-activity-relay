@@ -1,4 +1,4 @@
-// Package trainingmcp defines the read-only tools and their HTTP transport.
+// Package trainingmcp defines the training tools and their HTTP transport.
 package trainingmcp
 
 import (
@@ -22,7 +22,7 @@ type Repository interface {
 	GetActivitySeries(context.Context, SeriesInput) (Series, error)
 }
 
-func NewHandler(store Repository, logger *slog.Logger) http.Handler {
+func NewHandler(store Repository, logger *slog.Logger, register ...func(*mcp.Server)) http.Handler {
 	server := mcp.NewServer(&mcp.Implementation{Name: "health-activity-relay", Version: "1"}, nil)
 	tool := func(name, description string) *mcp.Tool {
 		return &mcp.Tool{Name: name, Description: description, Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true}}
@@ -48,6 +48,9 @@ func NewHandler(store Repository, logger *slog.Logger) http.Handler {
 		series, err := store.GetActivitySeries(ctx, input)
 		return nil, &series, trainingToolError(logger, err)
 	})
+	for _, addTools := range register {
+		addTools(server)
+	}
 	handler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, &mcp.StreamableHTTPOptions{
 		Stateless: true, JSONResponse: true, CrossOriginProtection: http.NewCrossOriginProtection(),
 	})

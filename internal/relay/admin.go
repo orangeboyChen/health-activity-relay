@@ -32,6 +32,7 @@ type adminService struct {
 	zone    *time.Location
 	enqueue enqueueImport
 	blog    *blogDeployment
+	actions *relayActions
 }
 
 func newAdmin(store postgresStore, config ManagementConfig, logger *slog.Logger) (*adminService, error) {
@@ -51,7 +52,11 @@ func newAdmin(store postgresStore, config ManagementConfig, logger *slog.Logger)
 	if err != nil {
 		return nil, err
 	}
-	return &adminService{store: store, keys: keys, logger: logger, origin: strings.TrimSuffix(config.Origin, "/"), host: u.Host, limit: config.TCXLimit, zone: zone, blog: blog}, nil
+	a := &adminService{store: store, keys: keys, logger: logger, origin: strings.TrimSuffix(config.Origin, "/"), host: u.Host, limit: config.TCXLimit, zone: zone, blog: blog}
+	if config.MCPAdminActionsEnabled {
+		a.actions = &relayActions{admin: a, pending: make(map[string]*relayAction)}
+	}
+	return a, nil
 }
 
 func (a *adminService) mount(root *http.ServeMux) {
@@ -66,6 +71,10 @@ func (a *adminService) mount(root *http.ServeMux) {
 		sub.Handle("GET /admin/"+file, http.StripPrefix("/admin/", http.FileServerFS(files)))
 	}
 	sub.HandleFunc("GET /admin/api/status", a.status)
+	if a.actions != nil {
+		sub.HandleFunc("GET /admin/mcp-actions/{id}", a.actions.review)
+		sub.HandleFunc("POST /admin/mcp-actions/{id}", a.actions.review)
+	}
 	if a.blog != nil {
 		sub.HandleFunc("GET /admin/api/blog-deploy", a.blogDeploy)
 		sub.HandleFunc("POST /admin/api/blog-deploy", a.blogDeploy)

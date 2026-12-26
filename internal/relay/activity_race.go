@@ -64,24 +64,39 @@ func (a *adminService) updateRace(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
+// activityRaceRow loads the state used to validate race changes and update the feed.
+func activityRaceRow(db *gorm.DB, id string) (relayActivityRow, error) {
+	var row relayActivityRow
+	err := db.Select("id", "kind", "distance", "minutes", "run_distance", "run_seconds", "hidden", "deleted", "race_name", "race_url").
+		Take(&row, clause.Eq{Column: "id", Value: id}).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		err = errNotFound
+	}
+	if err == nil && row.Deleted {
+		err = errDeletedActivity
+	}
+	return row, err
+}
+
 func (s postgresStore) setActivityRace(ctx context.Context, id string, race activityRace) error {
-	return s.write(ctx, func(tx *gorm.DB) (bool, error) {
-		var row relayActivityRow
-		err := tx.Select("id", "kind", "distance", "minutes", "run_distance", "run_seconds", "hidden", "deleted", "race_name", "race_url").
-			Take(&row, clause.Eq{Column: "id", Value: id}).Error
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return false, errNotFound
-		}
+	_, err := s.changeActivityRace(ctx, id, func(activityRace) (activityRace, error) { return race, nil })
+	return err
+}
+
+func (s postgresStore) changeActivityRace(ctx context.Context, id string, change func(activityRace) (activityRace, error)) (activityRace, error) {
+	var race activityRace
+	err := s.write(ctx, func(tx *gorm.DB) (bool, error) {
+		row, err := activityRaceRow(tx, id)
 		if err != nil {
 			return false, err
 		}
-		if row.Deleted {
-			return false, errDeletedActivity
-		}
-		if row.RaceName == race.Name && row.RaceURL == race.URL {
-			return false, nil
+		current := activityRace{Name: row.RaceName, URL: row.RaceURL}
+		race, err = change(current)
+		if err != nil || race == current {
+			return false, err
 		}
 		err = tx.Model(&row).Updates(map[string]any{"race_name": race.Name, "race_url": race.URL}).Error
 		return row.feedStatus() == feedIncluded, err
 	})
+	return race, err
 }

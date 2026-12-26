@@ -96,7 +96,7 @@ relay with the MCP bearer key.
   `{"activity_id":"example-run","race_link":"https://example.com/race"}`
   updates the link of an activity with an existing race name. The response includes
   the activity ID and the saved race fields.
-- `trigger_blog_build` takes an empty object and is available when Pages
+- `build_blog` takes an empty object and is available when Pages
   deployment is configured. It requests the same build as **Deploy to Pages**.
   The result distinguishes `dispatched` from `already_active` and includes the
   GitHub Actions run ID and URL. Open that URL for progress and the final

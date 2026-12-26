@@ -36,7 +36,7 @@ func checkMCPActionTools(t *testing.T, session *mcp.ClientSession, wantRace, wan
 	found := make(map[string]bool)
 	for _, tool := range list.Tools {
 		switch tool.Name {
-		case "trigger_blog_build", "update_activity_race":
+		case "build_blog", "update_activity_race":
 			found[tool.Name] = true
 			race := tool.Name == "update_activity_race"
 			hint := tool.Annotations
@@ -46,7 +46,7 @@ func checkMCPActionTools(t *testing.T, session *mcp.ClientSession, wantRace, wan
 			}
 		}
 	}
-	if found["update_activity_race"] != wantRace || found["trigger_blog_build"] != wantBuild {
+	if found["update_activity_race"] != wantRace || found["build_blog"] != wantBuild {
 		t.Fatalf("unexpected admin tools: %v", found)
 	}
 }
@@ -242,13 +242,13 @@ func TestMCPBlogBuild(t *testing.T) {
 
 	session := trainingClient(t, mux, actionTestToken)
 	checkMCPActionTools(t, session, true, true)
-	checkMCPActionError(t, session, "trigger_blog_build", map[string]string{"ref": "other"}, "ref")
+	checkMCPActionError(t, session, "build_blog", map[string]string{"ref": "other"}, "ref")
 	if dispatches.Load() != 0 {
 		t.Fatal("an invalid request dispatched a build")
 	}
 	const runURL = "https://github.com/example/blog/actions/runs/43"
 	statuses := make(map[any]int)
-	for _, result := range concurrentActions(t, session, "trigger_blog_build", map[string]any{}, map[string]any{}) {
+	for _, result := range concurrentActions(t, session, "build_blog", map[string]any{}, map[string]any{}) {
 		if result["run_id"] != json.Number("43") || result["run_url"] != runURL {
 			t.Fatalf("unexpected concurrent build result: %v", result)
 		}
@@ -258,20 +258,20 @@ func TestMCPBlogBuild(t *testing.T) {
 		t.Fatalf("concurrent calls returned %v and dispatched %d times", statuses, dispatches.Load())
 	}
 	mode.Store(1)
-	got := callTraining[blogBuildResult](t, session, "trigger_blog_build", struct{}{})
+	got := callTraining[blogBuildResult](t, session, "build_blog", struct{}{})
 	if got.Status != "already_active" || got.RunID != 42 || got.RunURL != "https://github.com/example/blog/actions/runs/42" {
 		t.Fatalf("did not return existing queued run: %+v", got)
 	}
 
 	mode.Store(2)
 	for range 2 {
-		got := callTraining[blogBuildResult](t, session, "trigger_blog_build", struct{}{})
+		got := callTraining[blogBuildResult](t, session, "build_blog", struct{}{})
 		if got.Status != "unconfirmed" || got.RunID != 0 || got.RunURL != "" || got.Message == "" {
 			t.Fatalf("uncertain build returned %+v", got)
 		}
 	}
 	mode.Store(3)
-	checkMCPActionError(t, session, "trigger_blog_build", struct{}{}, "could not check or start")
+	checkMCPActionError(t, session, "build_blog", struct{}{}, "could not check or start")
 	if got := dispatches.Load(); got != 2 {
 		t.Fatalf("received %d dispatches, want one confirmed and one unconfirmed", got)
 	}

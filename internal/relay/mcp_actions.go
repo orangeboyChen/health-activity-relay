@@ -45,11 +45,11 @@ func (a mcpAdminActions) register(server *mcp.Server) {
 	destructive, openWorld, closedWorld := true, true, false
 	if a.blog != nil {
 		mcp.AddTool(server, &mcp.Tool{
-			Name:        "trigger_blog_build",
+			Name:        "build_blog",
 			Description: "Run the configured Pages build or return an already active GitHub Actions run. Use the run URL to check progress and the final outcome.",
 			Annotations: &mcp.ToolAnnotations{DestructiveHint: &destructive, OpenWorldHint: &openWorld},
 		}, func(ctx context.Context, _ *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, *blogBuildResult, error) {
-			result, err := a.blog.triggerBuild(ctx)
+			result, err := a.blog.buildBlog(ctx)
 			return nil, result, err
 		})
 	}
@@ -84,7 +84,7 @@ func (a mcpAdminActions) updateRace(ctx context.Context, in raceUpdateInput) (*r
 	}
 }
 
-func (b *blogDeployment) triggerBuild(ctx context.Context) (*blogBuildResult, error) {
+func (b *blogDeployment) buildBlog(ctx context.Context) (*blogBuildResult, error) {
 	id, dispatched, err := b.findOrDispatch(ctx, true)
 	if errors.Is(err, errBlogDispatchUnconfirmed) {
 		return &blogBuildResult{

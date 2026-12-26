@@ -2,36 +2,56 @@ package relay
 
 import (
 	"bytes"
+	"encoding/json"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 const actionTestToken = "example-relay-mcp-key"
 
-func actionTestBrowser(t *testing.T, h http.Handler, method, target, origin string, session *http.Cookie, code int, contains string) {
+func checkMCPActionTools(t *testing.T, session *mcp.ClientSession, wantRace, wantBuild bool) {
 	t.Helper()
-	r := httptest.NewRequest(method, target, nil)
-	r.Header.Set("Origin", origin)
-	if session != nil {
-		r.AddCookie(session)
+	list, err := session.ListTools(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
 	}
-	w := httptest.NewRecorder()
-	h.ServeHTTP(w, r)
-	if w.Code != code || !strings.Contains(w.Body.String(), contains) {
-		t.Fatalf("%s returned %d, want %d and %q: %s", method, w.Code, code, contains, w.Body)
+	count := 3
+	if wantRace {
+		count++
+	}
+	if wantBuild {
+		count++
+	}
+	if len(list.Tools) != count {
+		t.Fatalf("got %d tools, want %d", len(list.Tools), count)
+	}
+	found := make(map[string]bool)
+	for _, tool := range list.Tools {
+		switch tool.Name {
+		case "trigger_blog_build", "update_activity_race":
+			found[tool.Name] = true
+			race := tool.Name == "update_activity_race"
+			hint := tool.Annotations
+			if hint == nil || hint.ReadOnlyHint || hint.DestructiveHint == nil || !*hint.DestructiveHint ||
+				hint.IdempotentHint != race || hint.OpenWorldHint == nil || *hint.OpenWorldHint == race {
+				t.Fatalf("inaccurate annotations for %s: %+v", tool.Name, hint)
+			}
+		}
+	}
+	if found["update_activity_race"] != wantRace || found["trigger_blog_build"] != wantBuild {
+		t.Fatalf("unexpected admin tools: %v", found)
 	}
 }
 
-func actionTestError(t *testing.T, session *mcp.ClientSession, tool string, args any, contains string) {
+func checkMCPActionError(t *testing.T, session *mcp.ClientSession, tool string, args any, contains string) {
 	t.Helper()
 	result, err := session.CallTool(t.Context(), &mcp.CallToolParams{Name: tool, Arguments: args})
 	if err != nil || !result.IsError {
@@ -45,30 +65,33 @@ func actionTestError(t *testing.T, session *mcp.ClientSession, tool string, args
 	t.Fatalf("%s did not return %q: %v", tool, contains, result.Content)
 }
 
-func checkRelayTools(t *testing.T, session *mcp.ClientSession, want map[string]bool) {
+func concurrentActions(t *testing.T, session *mcp.ClientSession, tool string, arguments ...map[string]any) []map[string]any {
 	t.Helper()
-	list, err := session.ListTools(t.Context(), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	found := make(map[string]bool)
-	for _, tool := range list.Tools {
-		switch tool.Name {
-		case "trigger_blog_build", "update_activity_race", "get_relay_action":
-			found[tool.Name] = true
-			if readOnly := tool.Annotations != nil && tool.Annotations.ReadOnlyHint; readOnly != (tool.Name == "get_relay_action") {
-				t.Fatalf("unexpected read-only hint for %s", tool.Name)
+	results := make([]map[string]any, len(arguments))
+	start := make(chan struct{})
+	var group sync.WaitGroup
+	for idx, args := range arguments {
+		group.Go(func() {
+			<-start
+			result, err := session.CallTool(t.Context(), &mcp.CallToolParams{Name: tool, Arguments: args})
+			if err != nil || result.IsError {
+				t.Errorf("%s failed: %+v (%v)", tool, result, err)
+				return
 			}
-		}
+			output, ok := result.StructuredContent.(map[string]any)
+			if !ok {
+				t.Errorf("%s did not return a structured object", tool)
+				return
+			}
+			results[idx] = output
+		})
 	}
-	for _, name := range []string{"trigger_blog_build", "update_activity_race", "get_relay_action"} {
-		if found[name] != want[name] {
-			t.Fatalf("%s availability = %t, want %t", name, found[name], want[name])
-		}
-	}
+	close(start)
+	group.Wait()
+	return results
 }
 
-func TestManagedMCPRaceApproval(t *testing.T) {
+func TestManagedMCPRaceUpdate(t *testing.T) {
 	cfg, management, _ := managedForTest(t)
 	management.MCPBearerToken = actionTestToken
 	management.MCPAdminActionsEnabled = true
@@ -78,119 +101,92 @@ func TestManagedMCPRaceApproval(t *testing.T) {
 	}
 	t.Cleanup(closeDB)
 
-	session := trainingClient(t, h, actionTestToken)
-	checkRelayTools(t, session, map[string]bool{"update_activity_race": true, "get_relay_action": true})
 	const id = "smoke-run-001"
 	const link = "https://example.com/race"
 	const nextLink = "https://example.com/new-race"
-	race := func(args map[string]any) relayActionResult {
-		t.Helper()
-		args["activity_id"] = id
-		result := callTraining[relayActionResult](t, session, "update_activity_race", args)
-		target, err := url.Parse(result.ApprovalURL)
-		if err != nil || result.Status != "awaiting_approval" || result.ActivityID != id ||
-			target.Scheme+"://"+target.Host != adminOrigin || target.Path != relayActionPath+result.RequestID {
-			t.Fatalf("invalid pending race edit: %+v (%v)", result, err)
+	body := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"update_activity_race","arguments":{"activity_id":"smoke-run-001","race_name":"Unauthorized Race"}}}`
+	for _, input := range []struct {
+		headers []string
+		origin  string
+		code    int
+	}{
+		{nil, "", http.StatusUnauthorized},
+		{[]string{"Bearer wrong-key"}, "", http.StatusUnauthorized},
+		{[]string{"Bearer " + cfg.IngestToken}, "", http.StatusUnauthorized},
+		{[]string{"Bearer " + cfg.ReadToken}, "", http.StatusUnauthorized},
+		{[]string{"Bearer " + actionTestToken, "Bearer wrong-key"}, "", http.StatusUnauthorized},
+		{[]string{"Bearer " + actionTestToken}, "https://browser.example", http.StatusForbidden},
+	} {
+		r := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(body))
+		r.Header.Set("Content-Type", "application/json")
+		r.Header.Set("Accept", "application/json, text/event-stream")
+		r.Header.Set("Origin", input.origin)
+		for _, header := range input.headers {
+			r.Header.Add("Authorization", header)
 		}
-		return result
-	}
-	status := func(pending relayActionResult) relayActionResult {
-		return callTraining[relayActionResult](t, session, "get_relay_action", map[string]string{"request_id": pending.RequestID})
-	}
-	wantRace := func(pending relayActionResult, want activityRace) {
-		t.Helper()
-		if got := status(pending); got.Status != "updated" || got.Race == nil || *got.Race != want || got.ApprovalURL != "" {
-			t.Fatalf("unexpected race edit result: %+v, want %+v", got, want)
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		if w.Code != input.code {
+			t.Fatalf("unauthorized MCP call returned %d, want %d", w.Code, input.code)
 		}
 	}
+	if feed := export(t, h); bytes.Contains(feed, []byte(`"race":`)) {
+		t.Fatal("an unauthorized MCP call edited a race")
+	}
+
+	session := trainingClient(t, h, actionTestToken)
+	checkMCPActionTools(t, session, true, false)
 	for _, input := range []struct {
 		args map[string]any
 		msg  string
 	}{
-		{map[string]any{"activity_id": id}, "supply race_name"},
+		{map[string]any{"race_name": "Race"}, "activity_id"},
+		{map[string]any{"activity_id": id, "race_name": nil, "race_link": nil}, "supply race_name"},
 		{map[string]any{"activity_id": " ", "race_name": "Race"}, "valid activity_id"},
+		{map[string]any{"activity_id": strings.Repeat("a", 1025), "race_name": "Race"}, "valid activity_id"},
 		{map[string]any{"activity_id": "missing", "race_name": "Race"}, "activity not found"},
 		{map[string]any{"activity_id": id, "race_link": link}, "enter a race name"},
 		{map[string]any{"activity_id": id, "race_name": "Race", "race_link": "/race"}, "HTTP or HTTPS"},
-		{map[string]any{"activity_id": id, "race_name": nil, "race_link": nil}, "supply race_name"},
+		{map[string]any{"activity_id": id, "race_name": "A\nB"}, "one line"},
+		{map[string]any{"activity_id": id, "race_name": "Race", "hidden": true}, "hidden"},
+		{map[string]any{"activity_id": id, "race_name": 42}, "race_name"},
 	} {
-		actionTestError(t, session, "update_activity_race", input.args, input.msg)
+		checkMCPActionError(t, session, "update_activity_race", input.args, input.msg)
 	}
-	first := race(map[string]any{"race_name": "  Sample <Race>  ", "race_link": link})
-	actionTestBrowser(t, h, "GET", first.ApprovalURL, "", nil, 401, "Sign in")
-	actionTestBrowser(t, h, "POST", first.ApprovalURL, adminOrigin, nil, 401, "Sign in")
-	if feed := export(t, h); bytes.Contains(feed, []byte(link)) {
-		t.Fatal("unapproved race was published")
-	}
-
-	begin := httptest.NewRequest("POST", adminOrigin+"/admin/api/register/begin", nil)
-	begin.Header.Set("Origin", adminOrigin)
-	begin.Header.Set("X-Bootstrap-Token", setupToken)
-	w := httptest.NewRecorder()
-	h.ServeHTTP(w, begin)
-	if w.Code != 200 {
-		t.Fatalf("could not begin test passkey registration: %d", w.Code)
-	}
-	finish := httptest.NewRequest("POST", adminOrigin+"/admin/api/register/finish", bytes.NewReader(keyReply(t, w.Body.Bytes(), makeKey(t), true)))
-	finish.Header.Set("Origin", adminOrigin)
-	finish.Header.Set("Content-Type", "application/json")
-	for _, cookie := range w.Result().Cookies() {
-		finish.AddCookie(cookie)
-	}
-	w = httptest.NewRecorder()
-	h.ServeHTTP(w, finish)
-	var admin *http.Cookie
-	for _, cookie := range w.Result().Cookies() {
-		if cookie.Name == sessionCookie {
-			admin = cookie
+	update := func(args map[string]any, want activityRace) {
+		t.Helper()
+		args["activity_id"] = id
+		got := callTraining[raceUpdateResult](t, session, "update_activity_race", args)
+		if got.ActivityID != id || got.Race != want {
+			t.Fatalf("unexpected race result: %+v, want %+v", got, want)
 		}
 	}
-	if w.Code != 204 || admin == nil {
-		t.Fatalf("could not establish fixture passkey session: %d", w.Code)
-	}
+	update(map[string]any{"race_name": "  Sample Race  ", "race_link": link}, activityRace{Name: "Sample Race", URL: link})
+	update(map[string]any{"race_name": nil, "race_link": nextLink}, activityRace{Name: "Sample Race", URL: nextLink})
+	update(map[string]any{"race_name": "Next Race"}, activityRace{Name: "Next Race", URL: nextLink})
+	checkMCPActionError(t, session, "update_activity_race", map[string]any{"activity_id": id, "race_name": ""}, "enter a race name")
+	update(map[string]any{"race_link": " "}, activityRace{Name: "Next Race"})
 
-	approve := func(pending relayActionResult, text string) {
-		t.Helper()
-		actionTestBrowser(t, h, "POST", pending.ApprovalURL, adminOrigin, admin, 200, text)
+	const parallelName = "Parallel Race"
+	concurrentActions(t, session, "update_activity_race",
+		map[string]any{"activity_id": id, "race_name": parallelName},
+		map[string]any{"activity_id": id, "race_link": link},
+	)
+	before := export(t, h)
+	if !bytes.Contains(before, []byte(parallelName)) || !bytes.Contains(before, []byte(link)) {
+		t.Fatal("concurrent race edits did not both reach the feed")
 	}
-	actionTestBrowser(t, h, "GET", first.ApprovalURL, "", admin, 200, "Sample &lt;Race&gt;")
-	actionTestBrowser(t, h, "POST", first.ApprovalURL, "https://wrong.example", admin, 403, "origin")
-	if status(first).Status != "awaiting_approval" {
-		t.Fatal("review GET or cross-origin POST approved a race edit")
+	update(map[string]any{"race_name": parallelName}, activityRace{Name: parallelName, URL: link})
+	if !bytes.Equal(before, export(t, h)) {
+		t.Fatal("same-value edit changed the published feed")
 	}
-	approve(first, "Race details saved")
-	wantRace(first, activityRace{Name: "Sample <Race>", URL: link})
-
-	rename := race(map[string]any{"race_name": "Other Race"})
-	relink := race(map[string]any{"race_name": nil, "race_link": nextLink})
-	approve(relink, "Race details saved")
-	wantRace(relink, activityRace{Name: "Sample <Race>", URL: nextLink})
-	approve(rename, "Race details saved")
-	wantRace(rename, activityRace{Name: "Other Race", URL: nextLink})
-	actionTestError(t, session, "update_activity_race", map[string]any{"activity_id": id, "race_name": ""}, "enter a race name")
-
-	// Link-only removal preserves the name. A link approved after the name is
-	// removed must be validated against the newly committed state.
-	staleLink := race(map[string]any{"race_link": link})
-	unlink := race(map[string]any{"race_link": " "})
-	actionTestBrowser(t, h, "GET", unlink.ApprovalURL, "", admin, 200, "<dd>Clear</dd>")
-	approve(unlink, "Race details saved")
-	wantRace(unlink, activityRace{Name: "Other Race"})
-
-	clear := race(map[string]any{"race_name": "", "race_link": ""})
-	approve(clear, "Race details saved")
-	wantRace(clear, activityRace{})
-	approve(staleLink, "enter a race name")
-	if got := status(staleLink); got.Status != "failed" || got.Race != nil {
-		t.Fatalf("stale approval returned %+v", got)
-	}
+	update(map[string]any{"race_name": "", "race_link": ""}, activityRace{})
 	if feed := export(t, h); bytes.Contains(feed, []byte(`"race":`)) {
 		t.Fatal("cleared race is still in the feed")
 	}
-	actionTestError(t, session, "get_relay_action", map[string]string{"request_id": "missing"}, "not found")
 }
 
-func TestMCPBlogBuildApproval(t *testing.T) {
+func TestMCPBlogBuild(t *testing.T) {
 	var mode, dispatches atomic.Int32
 	github := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method + " " + r.URL.Path {
@@ -198,6 +194,10 @@ func TestMCPBlogBuildApproval(t *testing.T) {
 			runs := `{"workflow_runs":[]}`
 			if mode.Load() == 1 {
 				runs = `{"workflow_runs":[{"id":42,"status":"queued"}]}`
+			}
+			if mode.Load() == 3 {
+				w.WriteHeader(http.StatusForbidden)
+				return
 			}
 			_, _ = io.WriteString(w, runs)
 		case "POST /actions/workflows/deploy.yml/dispatches":
@@ -220,81 +220,60 @@ func TestMCPBlogBuildApproval(t *testing.T) {
 	}))
 	t.Cleanup(github.Close)
 
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	admin, err := newAdmin(postgresStore{}, ManagementConfig{
-		Origin: adminOrigin, MCPAdminActionsEnabled: true, OpenSetup: true,
-		BlogRepository: testBlogRepo, BlogToken: testBlogToken,
-	}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+		Origin: adminOrigin, BlogRepository: testBlogRepo, BlogToken: testBlogToken,
+	}, logger)
 	if err != nil {
 		t.Fatal(err)
 	}
 	admin.blog.api = github.URL + "/actions/"
-	admin.keys.sessions["fixture-session"] = time.Now().Add(time.Hour)
-	cookie := &http.Cookie{Name: sessionCookie, Value: "fixture-session"}
 	mux := http.NewServeMux()
 	admin.mount(mux)
-	admin.mountMCP(mux, mockTrainingRepository{}, nil, actionTestToken)
-	unauthorized := request(mux, http.MethodPost, "/mcp", "wrong-key", "application/json", strings.NewReader("{}"))
-	if unauthorized.Code != http.StatusUnauthorized {
-		t.Fatalf("unexpected response to bad key: %d", unauthorized.Code)
+	mountMCP(mux, mockTrainingRepository{}, logger, nil, actionTestToken, (mcpAdminActions{blog: admin.blog}).register)
+	req := httptest.NewRequest(http.MethodPost, adminOrigin+"/admin/api/blog-deploy", nil)
+	req.Header.Set("Origin", adminOrigin)
+	req.Header.Set("Authorization", "Bearer "+actionTestToken)
+	w := httptest.NewRecorder()
+	mux.ServeHTTP(w, req)
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("MCP key alone authorized the Web admin: %d", w.Code)
 	}
-	session := trainingClient(t, mux, actionTestToken)
-	checkRelayTools(t, session, map[string]bool{"trigger_blog_build": true, "update_activity_race": true, "get_relay_action": true})
-	begin := func() relayActionResult {
-		t.Helper()
-		result := callTraining[relayActionResult](t, session, "trigger_blog_build", struct{}{})
-		if result.Status != "awaiting_approval" || result.ApprovalURL == "" || result.RunID != 0 {
-			t.Fatalf("unexpected pending build: %+v", result)
-		}
-		return result
-	}
-	result := func(pending relayActionResult, state string, id int64, runURL string) {
-		t.Helper()
-		got := callTraining[relayActionResult](t, session, "get_relay_action", map[string]string{"request_id": pending.RequestID})
-		if got.Status != state || got.RunID != id || got.RunURL != runURL || got.ApprovalURL != "" {
-			t.Fatalf("unexpected build outcome: %+v", got)
-		}
-	}
-	first := begin()
-	actionTestBrowser(t, mux, "GET", first.ApprovalURL, "", cookie, 200, "Confirm Pages build")
-	actionTestBrowser(t, mux, "POST", first.ApprovalURL, adminOrigin, nil, 401, "Sign in")
-	if dispatches.Load() != 0 {
-		t.Fatal("dispatched an unapproved build")
-	}
-	actionTestBrowser(t, mux, "POST", first.ApprovalURL, adminOrigin, cookie, 200, "Pages build requested")
-	actionTestBrowser(t, mux, "POST", first.ApprovalURL, adminOrigin, cookie, 200, "Pages build requested")
-	result(first, "dispatched", 43, "https://github.com/example/blog/actions/runs/43")
 
-	second := begin()
-	actionTestBrowser(t, mux, "POST", second.ApprovalURL, adminOrigin, cookie, 200, "already active")
-	result(second, "already_active", 43, "https://github.com/example/blog/actions/runs/43")
+	session := trainingClient(t, mux, actionTestToken)
+	checkMCPActionTools(t, session, true, true)
+	checkMCPActionError(t, session, "trigger_blog_build", map[string]string{"ref": "other"}, "ref")
+	if dispatches.Load() != 0 {
+		t.Fatal("an invalid request dispatched a build")
+	}
+	const runURL = "https://github.com/example/blog/actions/runs/43"
+	statuses := make(map[any]int)
+	for _, result := range concurrentActions(t, session, "trigger_blog_build", map[string]any{}, map[string]any{}) {
+		if result["run_id"] != json.Number("43") || result["run_url"] != runURL {
+			t.Fatalf("unexpected concurrent build result: %v", result)
+		}
+		statuses[result["status"]]++
+	}
+	if statuses["dispatched"] != 1 || statuses["already_active"] != 1 || dispatches.Load() != 1 {
+		t.Fatalf("concurrent calls returned %v and dispatched %d times", statuses, dispatches.Load())
+	}
 	mode.Store(1)
-	active := begin()
-	actionTestBrowser(t, mux, "POST", active.ApprovalURL, adminOrigin, cookie, 200, "already active")
-	result(active, "already_active", 42, "https://github.com/example/blog/actions/runs/42")
+	got := callTraining[blogBuildResult](t, session, "trigger_blog_build", struct{}{})
+	if got.Status != "already_active" || got.RunID != 42 || got.RunURL != "https://github.com/example/blog/actions/runs/42" {
+		t.Fatalf("did not return existing queued run: %+v", got)
+	}
 
 	mode.Store(2)
 	for range 2 {
-		unknown := begin()
-		actionTestBrowser(t, mux, "POST", unknown.ApprovalURL, adminOrigin, cookie, 200, "GitHub may have received")
-		result(unknown, "unconfirmed", 0, "")
+		got := callTraining[blogBuildResult](t, session, "trigger_blog_build", struct{}{})
+		if got.Status != "unconfirmed" || got.RunID != 0 || got.RunURL != "" || got.Message == "" {
+			t.Fatalf("uncertain build returned %+v", got)
+		}
 	}
+	mode.Store(3)
+	checkMCPActionError(t, session, "trigger_blog_build", struct{}{}, "could not check or start")
 	if got := dispatches.Load(); got != 2 {
 		t.Fatalf("received %d dispatches, want one confirmed and one unconfirmed", got)
-	}
-
-	expired := begin()
-	admin.actions.mu.Lock()
-	admin.actions.pending[expired.RequestID].expires = time.Now().Add(-time.Second)
-	admin.actions.mu.Unlock()
-	actionTestBrowser(t, mux, "GET", expired.ApprovalURL, "", cookie, 404, "expired")
-	actionTestBrowser(t, mux, "POST", expired.ApprovalURL, adminOrigin, cookie, 404, "expired")
-	actionTestError(t, session, "get_relay_action", map[string]string{"request_id": expired.RequestID}, "expired")
-	begin()
-	admin.actions.mu.Lock()
-	_, retained := admin.actions.pending[expired.RequestID]
-	admin.actions.mu.Unlock()
-	if retained {
-		t.Fatal("old approval was retained")
 	}
 }
 
@@ -317,13 +296,7 @@ func TestMCPAdminActionsConfiguration(t *testing.T) {
 		t.Fatal("invalid admin actions configuration accepted")
 	}
 
-	admin, err := newAdmin(postgresStore{}, ManagementConfig{Origin: adminOrigin}, slog.Default())
-	if err != nil {
-		t.Fatal(err)
-	}
 	mux := http.NewServeMux()
-	admin.mount(mux)
-	admin.mountMCP(mux, mockTrainingRepository{}, nil, actionTestToken)
-	checkRelayTools(t, trainingClient(t, mux, actionTestToken), nil)
-	actionTestBrowser(t, mux, "GET", adminOrigin+relayActionPath+"example", "", nil, 404, "")
+	mountMCP(mux, mockTrainingRepository{}, slog.Default(), nil, actionTestToken)
+	checkMCPActionTools(t, trainingClient(t, mux, actionTestToken), false, false)
 }

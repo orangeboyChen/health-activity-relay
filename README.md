@@ -84,29 +84,24 @@ connections. Workout subscriptions belong to the API key that created them.
 After rotating the key on all replicas, create fresh subscriptions with the
 new key.
 
-Set `MCP_ADMIN_ACTIONS_ENABLED=true` in managed mode to expose the admin
-actions to this MCP client. The existing bearer key authenticates requests.
-Each write requires a separate confirmation in the Relay admin, signed in
-with a passkey.
+Set `MCP_ADMIN_ACTIONS_ENABLED=true` in managed mode to let the MCP bearer key
+run the following admin actions. Each call executes the action and returns its
+result. If you use an OAuth gateway, configure it to authenticate to the
+relay with the MCP bearer key.
 
 - `update_activity_race` takes an `activity_id` from `search_activities` and
   one or both of `race_name` and `race_link`. Omit a field or use `null` to preserve it.
   Supply an empty string to clear a field. To remove a race that has a link,
   explicitly clear both fields. A race link requires a race name. For example,
   `{"activity_id":"example-run","race_link":"https://example.com/race"}`
-  updates the link of an activity with an existing race name.
+  updates the link of an activity with an existing race name. The response includes
+  the activity ID and the saved race fields.
 - `trigger_blog_build` takes an empty object and is available when Pages
   deployment is configured. It requests the same build as **Deploy to Pages**.
   The result distinguishes `dispatched` from `already_active` and includes the
   GitHub Actions run ID and URL. Open that URL for progress and the final
   outcome. If the outcome is `unconfirmed`, check GitHub Actions before
   requesting another build.
-
-For either action, open the returned `approval_url`, review the request and
-select **Confirm**. Use `get_relay_action` with the returned `request_id` to
-read the outcome, including the saved race fields or the build run. Approval
-requests and results expire after ten minutes and are held on the same
-replica as the admin session.
 
 ## Configure Health Auto Export
 

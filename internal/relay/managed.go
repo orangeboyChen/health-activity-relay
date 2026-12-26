@@ -21,6 +21,7 @@ import (
 	"github.com/minio/minio-go/v7"
 	"github.com/minio/minio-go/v7/pkg/credentials"
 	"github.com/modelcontextprotocol/go-sdk/auth"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/orangeboyChen/health-activity-relay/internal/trainingmcp"
 )
 
@@ -193,14 +194,19 @@ func newManaged(ctx context.Context, config Config, c ManagementConfig, logger *
 	}
 	mux := relayMux(config, logger, s, enqueue)
 	admin.mount(mux)
-	admin.mountMCP(mux, trainingMCPStore{s, config.MaxBodyBytes, c.TCXLimit}, s.events, c.MCPBearerToken)
+	var register []func(*mcp.Server)
+	if c.MCPAdminActionsEnabled {
+		actions := mcpAdminActions{store: s, blog: admin.blog}
+		register = append(register, actions.register)
+	}
+	mountMCP(mux, trainingMCPStore{s, config.MaxBodyBytes, c.TCXLimit}, logger, s.events, c.MCPBearerToken, register...)
 	return mux, closeDB, nil
 }
 
-func (a *adminService) mountMCP(mux *http.ServeMux, store trainingmcp.Repository, events *workoutEvents, token string) {
+func mountMCP(mux *http.ServeMux, store trainingmcp.Repository, logger *slog.Logger, events *workoutEvents, token string, register ...func(*mcp.Server)) {
 	mcpKey := sha256.Sum256([]byte(token))
 	binding := hex.EncodeToString(mcpKey[:])
-	trainingHandler := trainingmcp.NewHandler(store, a.logger, a.actions.register)
+	trainingHandler := trainingmcp.NewHandler(store, logger, register...)
 	if events != nil {
 		trainingHandler = events.wrap(trainingHandler)
 	}

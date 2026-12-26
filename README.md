@@ -75,7 +75,7 @@ Use **Hide** to remove an activity from the feed and **Show** in the Hidden filt
 
 PostgreSQL stores normalized activities, source links and passkey records. RustFS stores gzip-compressed originals under content-addressed keys. The relay removes a deleted activity’s original file once no other activity references it. For a shared JSON upload, the unchanged original stays downloadable from the remaining activities. Startup and reimports also remove superseded originals once they have no remaining references. Archive cleanup runs in the background and retries storage failures. Bucket versioning rules still apply. Back up PostgreSQL and the archive bucket together. The legacy filesystem mode remains available without `DATABASE_URL`.
 
-## Connect an MCP client for training analysis
+## Connect an MCP client
 
 In managed mode, `/mcp` serves Streamable HTTP. Set `MCP_BEARER_TOKEN` to a dedicated API key to use the managed MCP
 endpoint. Send it as `Authorization: Bearer <token>` to `/mcp`. Keep this key
@@ -83,6 +83,24 @@ separate from ingest, read and administrator credentials. Use HTTPS for remote
 connections. Workout subscriptions belong to the API key that created them.
 After rotating the key on all replicas, create fresh subscriptions with the
 new key.
+
+The MCP bearer key also authorizes the following admin actions. Each call
+executes the action and returns its result. If you use an OAuth gateway,
+configure it to authenticate to the relay with the MCP bearer key.
+
+- `update_activity_race` takes an `activity_id` from `search_activities` and
+  one or both of `race_name` and `race_link`. Omit a field or use `null` to preserve it.
+  Supply an empty string to clear a field. To remove a race that has a link,
+  explicitly clear both fields. A race link requires a race name. For example,
+  `{"activity_id":"example-run","race_link":"https://example.com/race"}`
+  updates the link of an activity with an existing race name. The response includes
+  the activity ID and the saved race fields.
+- `build_blog` takes an empty object and requests the same build as
+  **Deploy to Pages** in the Relay admin.
+  The result distinguishes `dispatched` from `already_active` and includes the
+  GitHub Actions run ID and URL. Open that URL for progress and the final
+  outcome. If the outcome is `unconfirmed`, check GitHub Actions before
+  requesting another build.
 
 ## Configure Health Auto Export
 
@@ -101,7 +119,7 @@ The app's background execution depends on iOS. In managed mode with the GitHub s
 | --- | --- | --- |
 | `POST /ingest` | Ingest token | `202` after durably queuing a Workouts document |
 | `GET /activities.json` | Read token | Filtered export as `{ "updatedAt": ..., "activities": [...] }` |
-| `POST /mcp` | Bearer API key | Read-only private training tools in managed mode |
+| `POST /mcp` | Bearer API key | Private training tools and admin actions in managed mode |
 | `GET /healthz` | None | `204` when the server is ready |
 
 The blog feed publishes activity IDs, sport kinds, distances in kilometers, durations in minutes, and GPS points in `[longitude, latitude]` order. It includes optional metrics, place labels, and device names used by the blog, when supplied by the original export. An activity tagged in the admin page includes a `race` object with `name` and an optional `url`. The date is a calendar day in Asia/Shanghai, and the `dayOrder` ordinal starts at 1 for the earliest published activity each day. The feed omits start times, original activity IDs, and upload timestamps. Public IDs are derived with the private ingest key. Rotating that key changes the URLs of previously published activities.

@@ -21,23 +21,34 @@ type activityRace struct {
 	URL  string `json:"url,omitempty"`
 }
 
+type raceValidationError string
+
+func (e raceValidationError) Error() string { return string(e) }
+
 func (race activityRace) validated() (activityRace, error) {
 	race.Name = strings.TrimSpace(race.Name)
 	race.URL = strings.TrimSpace(race.URL)
+	if err := race.validate(); err != nil {
+		return activityRace{}, err
+	}
+	return race, nil
+}
+
+func (race activityRace) validate() error {
 	if race.Name == "" && race.URL != "" {
-		return activityRace{}, errors.New("enter a race name before adding a link")
+		return raceValidationError("enter a race name before adding a link")
 	}
 	if utf8.RuneCountInString(race.Name) > 160 || strings.IndexFunc(race.Name, unicode.IsControl) != -1 {
-		return activityRace{}, errors.New("enter a race name of up to 160 characters on one line")
+		return raceValidationError("enter a race name of up to 160 characters on one line")
 	}
 	if race.URL != "" {
 		link, err := url.Parse(race.URL)
 		if len(race.URL) > 2048 || err != nil || link.Hostname() == "" ||
 			link.User != nil || (link.Scheme != "https" && link.Scheme != "http") {
-			return activityRace{}, errors.New("enter a full HTTP or HTTPS race link without credentials")
+			return raceValidationError("enter a full HTTP or HTTPS race link without credentials")
 		}
 	}
-	return race, nil
+	return nil
 }
 
 func (a *adminService) updateRace(w http.ResponseWriter, r *http.Request) {
@@ -65,7 +76,13 @@ func (a *adminService) updateRace(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s postgresStore) setActivityRace(ctx context.Context, id string, race activityRace) error {
-	return s.write(ctx, func(tx *gorm.DB) (bool, error) {
+	_, err := s.changeActivityRace(ctx, id, func(activityRace) (activityRace, error) { return race, nil })
+	return err
+}
+
+func (s postgresStore) changeActivityRace(ctx context.Context, id string, change func(activityRace) (activityRace, error)) (activityRace, error) {
+	var race activityRace
+	err := s.write(ctx, func(tx *gorm.DB) (bool, error) {
 		var row relayActivityRow
 		err := tx.Select("id", "kind", "distance", "minutes", "run_distance", "run_seconds", "hidden", "deleted", "race_name", "race_url").
 			Take(&row, clause.Eq{Column: "id", Value: id}).Error
@@ -78,10 +95,13 @@ func (s postgresStore) setActivityRace(ctx context.Context, id string, race acti
 		if row.Deleted {
 			return false, errDeletedActivity
 		}
-		if row.RaceName == race.Name && row.RaceURL == race.URL {
-			return false, nil
+		current := activityRace{Name: row.RaceName, URL: row.RaceURL}
+		race, err = change(current)
+		if err != nil || race == current {
+			return false, err
 		}
 		err = tx.Model(&row).Updates(map[string]any{"race_name": race.Name, "race_url": race.URL}).Error
 		return row.feedStatus() == feedIncluded, err
 	})
+	return race, err
 }

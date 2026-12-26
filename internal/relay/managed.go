@@ -7,7 +7,6 @@ import (
 	"crypto/subtle"
 	"encoding/hex"
 	"errors"
-	"github.com/modelcontextprotocol/go-sdk/auth"
 	"io"
 	"log/slog"
 	"net/http"
@@ -21,6 +20,7 @@ import (
 
 	"github.com/minio/minio-go/v7"
 	"github.com/minio/minio-go/v7/pkg/credentials"
+	"github.com/modelcontextprotocol/go-sdk/auth"
 	"github.com/orangeboyChen/health-activity-relay/internal/trainingmcp"
 )
 
@@ -116,8 +116,6 @@ func newManaged(ctx context.Context, config Config, c ManagementConfig, logger *
 	if c.MCPBearerToken != "" && (c.MCPBearerToken == config.IngestToken || c.MCPBearerToken == config.ReadToken || c.MCPBearerToken == c.BootstrapToken) {
 		return nil, nil, errors.New("MCP_BEARER_TOKEN must differ from other Relay credentials")
 	}
-	mcpKey := sha256.Sum256([]byte(c.MCPBearerToken))
-	binding := hex.EncodeToString(mcpKey[:])
 	if c.WorkoutEventsHost != "" && !validWorkoutCallbackHost(c.WorkoutEventsHost) {
 		return nil, nil, errors.New("MCP_EVENTS_CALLBACK_HOST must be an exact HTTPS callback hostname")
 	}
@@ -146,6 +144,8 @@ func newManaged(ctx context.Context, config Config, c ManagementConfig, logger *
 	}
 	var enqueue enqueueImport
 	if eventsEnabled {
+		mcpKey := sha256.Sum256([]byte(c.MCPBearerToken))
+		binding := hex.EncodeToString(mcpKey[:])
 		s.events = &workoutEvents{db: db, binding: binding, host: c.WorkoutEventsHost, client: workoutWebhookClient(c.WorkoutEventsAllowedCIDRs), logger: logger}
 	}
 	if worker {
@@ -180,19 +180,26 @@ func newManaged(ctx context.Context, config Config, c ManagementConfig, logger *
 	}
 	mux := relayMux(config, logger, s, enqueue)
 	admin.mount(mux)
-	trainingHandler := trainingmcp.NewHandler(trainingMCPStore{s, config.MaxBodyBytes, c.TCXLimit}, logger)
-	if s.events != nil {
-		trainingHandler = s.events.wrap(trainingHandler)
+	actions := mcpAdminActions{store: s, blog: admin.blog}
+	mountMCP(mux, trainingMCPStore{s, config.MaxBodyBytes, c.TCXLimit}, logger, s.events, c.MCPBearerToken, actions)
+	return mux, closeDB, nil
+}
+
+func mountMCP(mux *http.ServeMux, store trainingmcp.Repository, logger *slog.Logger, events *workoutEvents, token string, actions mcpAdminActions) {
+	mcpKey := sha256.Sum256([]byte(token))
+	binding := hex.EncodeToString(mcpKey[:])
+	trainingHandler := trainingmcp.NewHandler(store, logger, actions.register)
+	if events != nil {
+		trainingHandler = events.wrap(trainingHandler)
 	}
-	verify := func(_ context.Context, token string, r *http.Request) (*auth.TokenInfo, error) {
-		digest := sha256.Sum256([]byte(token))
-		if c.MCPBearerToken == "" || len(r.Header.Values("Authorization")) != 1 || subtle.ConstantTimeCompare(mcpKey[:], digest[:]) != 1 {
+	verify := func(_ context.Context, provided string, r *http.Request) (*auth.TokenInfo, error) {
+		digest := sha256.Sum256([]byte(provided))
+		if token == "" || len(r.Header.Values("Authorization")) != 1 || subtle.ConstantTimeCompare(mcpKey[:], digest[:]) != 1 {
 			return nil, auth.ErrInvalidToken
 		}
 		return &auth.TokenInfo{UserID: binding}, nil
 	}
 	mux.Handle("/mcp", auth.RequireBearerToken(verify, &auth.RequireBearerTokenOptions{AllowMissingExpiration: true})(trainingHandler))
-	return mux, closeDB, nil
 }
 
 func (s postgresStore) importLegacy(ctx context.Context, dataDir string) error {
